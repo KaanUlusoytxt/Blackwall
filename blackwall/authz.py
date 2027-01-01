@@ -314,6 +314,12 @@ def missing_content(orig: str, rep: str, url: str = "") -> bool:
     return False
 
 
+def as_read(r: active.Resp) -> str:
+    """The answer as the agent gets it: what its pattern is matched against, or the pattern would tell what is hidden."""
+    from blackwall.agentpolicy import accounts
+    return accounts.shown(r.text, "both" if r.status == 206 else "") if r.shown is None else r.shown
+
+
 def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], url: str = "") -> str:
     if rep.error or rep.status is None:
         return "error"
@@ -324,7 +330,7 @@ def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern
         return "enforced"
     if redirected_away(orig, rep, url):
         return "enforced"
-    if enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text):
+    if enforce_rx and enforce_rx.search(as_read(rep)) and not enforce_rx.search(as_read(orig)):
         return "enforced"
     if 200 <= rep.status < 300 and negative_body(rep.text) and not negative_body(orig.text):
         return "enforced"       # 200 OK, but the body says it was refused
@@ -377,18 +383,18 @@ def origin_of(url: str) -> tuple[str, str, Optional[int]]:
         return "", "", None
 
 
-def borrowed_session(flow_id: int, src: str, headers, url: str, typed=()) -> tuple[list[tuple[str, str]], list[str]]:
+def borrowed_session(flow_id: int, src: str, headers, url: str, typed=(), names=()) -> tuple[list[tuple[str, str]], list[str]]:
     """(session headers, names of the bot-check cookies left out) that a request to ``url`` takes from History flow
     ``flow_id`` (``session_from_flow_id``: its URL ``src``, its request ``headers``): Cookie, Authorization and CSRF/XSRF,
-    the same rule as run_authz's low_from_flow_id, minus the names ``typed`` by the caller (lower case). Only on the SAME
-    origin: a session never goes to another host. Bot-check cookies (cf_clearance, datadome, _abck, ...) are left out by
+    the same rule as run_authz's low_from_flow_id, plus the headers ``names``, minus the names ``typed`` by the caller
+    (lower case). Only on the SAME origin: a session never goes to another host. Bot-check cookies (cf_clearance, datadome, _abck, ...) are left out by
     the filter of browser_open's hand-over (``agentbrowser.handoff_cookies``). ValueError: why there is none."""
     from blackwall import agentbrowser
     if not origin_of(url)[1] or origin_of(src) != origin_of(url):
         s, h, p = origin_of(src)
         raise ValueError(f"session_from_flow_id={flow_id} is on another origin ({s}://{h}:{p}) than the "
                          f"target {url}: a session is never sent to another host")
-    got = extract_session_headers(headers)
+    got = extract_session_headers(headers, [*AUTH_HEADERS, *names])
     if not got:
         raise ValueError(f"session_from_flow_id={flow_id}: the flow carries no Cookie/Authorization/CSRF header")
     cookies = [v for k, v in got if k.lower() == "cookie"] if "cookie" not in typed else []
@@ -576,6 +582,10 @@ def apply_replacements(base: active.Base, repl: list[tuple[str, str]], agent: bo
     if not repl or agent and holds_password(base):
         return base, 0
     sp = urlsplit(base.url)
+    if agent:                   # (that a text was found there would tell a part of a value that is hidden from a hunt)
+        from blackwall.agentpolicy import accounts
+        there = accounts.shown("\n".join([sp.path, sp.query, (base.body or b"").decode("utf-8", "surrogateescape")]))
+        repl = [x for x in repl if x[0] in there]
     path, query = _swap(sp.path, repl), _swap(sp.query, repl)
     body = _swap(base.body or b"", [(a.encode(), b.encode()) for a, b in repl])
     changed = (path != sp.path) + (query != sp.query) + (body != (base.body or b""))
@@ -586,7 +596,8 @@ def apply_replacements(base: active.Base, repl: list[tuple[str, str]], agent: bo
 
 
 def snippet(text: str, n: int = SNIPPET_LEN) -> str:
-    t = " ".join((text or "").split())
+    from blackwall.agentpolicy import accounts
+    t = " ".join(accounts.shown(text or "").split())        # (before it is cut: half a value would not be recognised)
     return t[:n] + ("…" if len(t) > n else "")
 
 
@@ -1134,7 +1145,7 @@ def write_succeeded(method: str, rep: active.Resp, enforce_rx=None, headers=()) 
         return False
     if negative_body(rep.text):
         return False
-    return not (enforce_rx and enforce_rx.search(rep.text))
+    return not (enforce_rx and enforce_rx.search(as_read(rep)))
 
 
 def stale_why(status) -> str:
@@ -1321,7 +1332,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
-    if rep.status in (401, 403, 404) or login or (enforce_rx and enforce_rx.search(rep.text) and not enforce_rx.search(orig.text)):
+    if rep.status in (401, 403, 404) or login or (enforce_rx and enforce_rx.search(as_read(rep)) and not enforce_rx.search(as_read(orig))):
         return "enforced", f"denied ({rep.status})"
     if rep.status >= 400:
         return "unknown", f"status {rep.status}: {unclear_status(rep.status)}, check manually"
@@ -1476,7 +1487,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                           "re-sent (resend_original=true to allow it)")
         row["skip_code"] = "no_response"
         return row
-    row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, 120))
+    row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(as_read(orig), 120))
     if orig.error:
         row["error"] = orig.error
         return row
@@ -1581,7 +1592,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         if swapped and not low and v == "enforced" and not_fresh:
             v, why = "unknown", (f"{why}; but the fresh privileged session has no value for {', '.join(not_fresh)}: the denial "
                                  "may only mean that (take priv_from_flow_id from a request that carries it)")
-        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text), **member,
+        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(as_read(r)), **member,
                    **({"replaced": changed} if swapped else {}), **wrote(r)}
 
     def wrote(r) -> dict:

@@ -7,6 +7,7 @@ import time
 from typing import Callable, Optional
 from urllib.parse import unquote, urlsplit
 
+from blackwall.agentpolicy import accounts
 from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, SMUGGLING_RETEST_CAP_S, Stop
 from blackwall.proof.spec import cap_for, primary_flow, schedule
 from blackwall.proof.flows import (
@@ -15,7 +16,7 @@ from blackwall.proof.flows import (
 )
 from blackwall.proof.planning import _WITNESS_AS_GUEST, _as_identity
 from blackwall.proof import fileread, fileread_local, replay
-from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _known_text, _len_close, _page_similarity, _text, _words as _text_words
+from blackwall.proof.replay import Replayer, WITNESS_SIMILARITY, _body, _holds, _known_text, _len_close, _page_similarity, _words as _text_words
 from blackwall.proof.boolean import TRUE_ADDS_NOTHING
 from blackwall.proof.kinds import _RUN, _echoed, _oast_unpolled, _same_answer
 
@@ -362,7 +363,7 @@ def _shows_marker(p: dict, row) -> bool:
     b = _col(row, "resp_plain")
     if b is None:
         b = _col(row, "resp_body")
-    return p["marker"] in bytes(b or b"").decode("utf-8", "replace")
+    return p["marker"] in accounts.shown(bytes(b or b"").decode("utf-8", "replace"))
 
 
 def _witness_flows(p: dict, rows: dict) -> list[tuple[int, bool]]:
@@ -485,8 +486,8 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
         if sum(1 for i, _d in seen if i == fid) < 2:
             rp.replay(fid)                                     # the proof stopped at the first miss: look once more
         mine = [d for i, d in seen if i == fid]
-        if any(d.get("status_code") is not None and marker in _text(d) for d in mine):
-            return "inconclusive", (f"the marker was in {sum(marker in _text(d) for d in mine)} of {len(mine)} replays "
+        if any(d.get("status_code") is not None and _holds(d, marker) for d in mine):
+            return "inconclusive", (f"the marker was in {sum(_holds(d, marker) for d in mine)} of {len(mine)} replays "
                                     f"of flow {fid}: unstable, neither proven nor gone")
         what = "verbatim (unencoded) " if p["reflection"] else ""
         oid = None if p["reflection"] else p.get("owner_flow_id")
@@ -495,7 +496,7 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
             # the owner still sees it can its absence for the exploit identity mean a fix
             own = [d for i, d in seen if i == oid] or [rp.replay(oid)]
             o = own[-1]
-            if o.get("status_code") is None or marker not in _text(o):
+            if o.get("status_code") is None or not _holds(o, marker):
                 return "inconclusive", (f"the marker is no longer in the replays of flow {fid}, but the owner's own view "
                                         f"(flow {oid}) does not show it either: the owner's data changed (or the target "
                                         f"no longer answers the owner as before), the marker is no longer valid, so its "
@@ -546,7 +547,7 @@ def _confirm(p: dict, rp: Replayer, seen: list, res: dict) -> tuple[str, str]:
     # state_change: the exploit action did not produce the marker on the first read after it; read once more
     kid = p["check_flow_id"]
     d = rp.replay(kid)
-    if d.get("status_code") is not None and p["marker"] in _text(d):
+    if d.get("status_code") is not None and _holds(d, p["marker"]):
         return "inconclusive", ("the marker was not in the first read after the exploit action but showed in the next: "
                                 "a late consequence, neither proven nor gone")
     return "fixed", (f"after the control action and the exploit action (flow {p['action_flow_id']}) two reads of flow "

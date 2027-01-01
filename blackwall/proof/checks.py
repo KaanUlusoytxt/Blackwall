@@ -8,6 +8,7 @@ import sqlite3
 from typing import Optional
 from urllib.parse import urlsplit
 
+from blackwall.agentpolicy import accounts
 from blackwall.proof.base import MAX_BODY, ProofError
 from blackwall.proof import fileread, scriptrun, smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
@@ -120,7 +121,7 @@ def _check_smuggling(proof: dict, rows: dict, vuln_class: str) -> None:
 
 def _check_one_param(proof: dict, rows: dict) -> None:
     """timing / differential: every variant is the base request with ONE value changed (query, body or a cookie)."""
-    kind = proof["kind"]
+    kind, rows = proof["kind"], {i: accounts.seen_row(r) for i, r in rows.items()}
     if kind == "timing":
         base, d = rows[proof["baseline_flow_id"]], proof["min_delay_s"]
         names = set()
@@ -253,7 +254,7 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     stored = _col(o, "resp_plain")
     if stored is None:
         stored = _col(o, "resp_body")
-    if stored is None or marker.encode() not in bytes(stored)[:MAX_BODY]:
+    if stored is None or marker not in accounts.shown(bytes(stored)[:MAX_BODY].decode("utf-8", "surrogateescape")):
         if (why := other_charset(marker, bytes(stored or b"")[:MAX_BODY], _resp_headers(o))):
             raise ProofError(f"the stored answer of the owner flow {oid} {why}, and text of the owner's")
         raise ProofError(f"the stored answer of the owner flow {oid} does not contain the marker: the owner's own view "
@@ -304,7 +305,7 @@ def _check_state(proof: dict, rows: dict) -> None:
         if _body_params(ctype, rows[i]["req_body"] or b"")[0] in ("multipart", "raw"):
             raise ProofError(f"flow {i} has an opaque body (multipart / XML / text): state_change compares named "
                              f"parameters, and an opaque body is one value that could differ in anything")
-    ch, why = state_param_diff(a, c)
+    ch, why = state_param_diff(accounts.seen_row(a), accounts.seen_row(c))
     if not ch:
         raise ProofError(f"the control action flow {cid} must be the exploit action flow {aid} with exactly ONE "
                          f"parameter changed, added or removed: {why}")

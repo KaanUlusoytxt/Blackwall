@@ -127,7 +127,7 @@ def _plan_authz(b: dict) -> tuple[int, list[str], dict, bool, frozenset, list[di
         raise RuleRefused(f"the session headers carry a {'; '.join(session['why'])}: every replay may change state. Name the "
                           "requests in flow_ids, without skip_writes")
     facts, unsafe = [], bool(b.get("resend_original")) or session["unsafe"]
-    for _fid, base in bases if refused else replayed(bases, priv_h, use=False):
+    for _fid, base in bases if refused else replayed(bases, priv_h, use=False)[0]:
         write = authz.is_write(base.method, base.headers)
         swapped, changed = authz.apply_replacements(base, repl, True)
         plain = _authz_fact(base)

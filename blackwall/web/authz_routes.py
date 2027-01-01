@@ -88,7 +88,10 @@ def _authz_history(fid: int, base: active.Base, low: list[tuple[str, str]], name
     id in it (``/account?id=1`` against the low user's ``/account?id=2``) the two are different objects."""
     conn = db.connect()
     try:
-        stored = _resp_of_row(db.get_flow_raw(conn, fid))
+        row = db.get_flow_raw(conn, fid)
+        stored = _resp_of_row(row)
+        if stored is not None and (view := agentpolicy.accounts.view()) is not None:
+            stored.shown = view.text(stored.text, row["owner"], "both" if stored.status == 206 else "")
         session_names = {*authz.AUTH_HEADERS, *(n.lower() for n in names or ())}
         creds = {k.lower(): v for k, v in low if k.lower() in session_names}
         if not creds:
@@ -153,8 +156,9 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
                 max_requests=1_000_000)
     # older History rows past the row window are counted too (rows_not_examined): the selection is then a floor
     window: dict = {}
-    selected = _scan_bases(conn, sb, window, lambda headers: authz.session_rank(headers, low, names),
-                           agentpolicy.mask_url if agent else None)
+    view = agentpolicy.accounts.view()
+    selected = _scan_bases(conn, sb, window, lambda headers: authz.session_rank(headers, low, names), None if not agent else (
+        lambda path, owner: agentpolicy.mask_url(path) if view is None else view.text(agentpolicy.mask_url(path), owner)))
     other_host = 0
     if agent:   # an agent's out-of-scope flows are dropped like unknown ids (no host oracle)
         selected = [(f, b) for f, b in selected if config.host_in_strict_scope(httpx.URL(b.url).host or "")]
@@ -175,6 +179,19 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
         selected_run = selected
     return {"selected": selected, "writes": writes, "run": selected_run, "bases": selected_run[:cap], "window": window,
             "cap": cap, "other_host": other_host}
+
+
+def _as_read(rows: list[dict]) -> list[dict]:
+    """Rows of the result (with ``flow_id``) as a hunt may read them: a URL can hold a session of the user's, and a reason or a
+    snippet quote the recorded answer."""
+    view = agentpolicy.accounts.view()
+    if view is None or not rows:
+        return rows
+    conn = db.connect()
+    try:
+        return [{k: v for k, v in r.items() if k != "id"} for r in view.rows(conn, [r | {"id": r["flow_id"]} for r in rows])]
+    finally:
+        conn.close()
 
 
 @router.post("/api/authz")
@@ -266,7 +283,11 @@ async def api_authz(body: AuthzIn):
         if priv_host and (httpx.URL(b.url).host or "").lower() != priv_host:
             raise HTTPException(400, f"priv_from_flow_id host '{priv_host}' differs from the tested request host "
                                      f"'{httpx.URL(b.url).host}': a session is never sent to another host")
-    bases = await asyncio.to_thread(agentpolicy.accounts.replayed, bases, priv)
+    bases, left, notes = await asyncio.to_thread(agentpolicy.accounts.replayed, bases, priv)
+    cut_log = [*cut_log, *notes]
+    skipped_rows += [{"method": b.method, "url": b.url, "orig_status": None, "orig_len": None, "low": None, "unauth": None, "swap": None,
+                      "skipped": why, "skip_code": "users_session", "flow_id": f} for f, b, why in left]
+    skipped_rows = await asyncio.to_thread(_as_read, skipped_rows)
     job = _new_tool_job("authz", low_headers=low, unauth=body.unauth, enforce_regex=body.enforce_regex,
                         replace=repl, agent=bool(netguard.agent_ctx.get()), low_member_of=members, swap=body.swap_with_privileged, baseline_unsafe=body.baseline_unsafe_methods, resend_original=body.resend_original, low_strip=strip, low_strip_rx=strip_rx,
                         low_body_csrf=low_body_csrf, priv_strip=priv_strip,
@@ -288,9 +309,10 @@ async def api_authz(body: AuthzIn):
         # allow_foreign_host (hostguard.replay_allow); else the wire guard refuses it
         tok = hostguard.permit(await asyncio.to_thread(_replay_allow_of, fid))
         try:
-            return await authz.test_request(job, base, send, report, stored, own, priv or None, priv_csrf)
+            row = await authz.test_request(job, base, send, report, stored, own, priv or None, priv_csrf)
         finally:
             hostguard.reset(tok)
+        return (await asyncio.to_thread(_as_read, [row | {"flow_id": fid}]))[0]
 
     def stopped(why: str, odd: list[tuple[float, dict]]) -> None:
         """An account of a hunt is logged out (``agentpolicy.accounts``): what was refused since it was last seen logged in says

@@ -27,6 +27,7 @@ import zlib
 from typing import Any, Callable, Optional
 
 from blackwall import db, payloads
+from blackwall.agentpolicy import accounts
 from blackwall.proof.base import MIN_MARKER, ProofError
 from blackwall.proof.checks import _PROOF_SOURCES, _resp_headers
 from blackwall.proof.flows import _headers_of, _origin_of, _params_of, load_flows, same_host
@@ -327,7 +328,7 @@ def _sent_by_agent(text: str, a, owner: str, strict: bool, unstored: list[str]) 
         finally:
             conn.close()
     for r in rows("owner=?", [owner]):
-        if why := sent.add(r):
+        if why := sent.add(accounts.seen_row(r)):
             return int(r["id"]), why
     if sent.in_small_pieces():
         return int(a["id"]), PART
@@ -381,11 +382,13 @@ def fits(text: str, pattern: Optional[str]) -> bool:
 
 
 def _answer(r) -> tuple[list, str]:
+    """(headers, body), as the run got them: what is hidden from it is no text it read."""
     headers = _resp_headers(r)
     body, _enc, too_large = db.decode_body(r["resp_body"], headers)
     if too_large:
         raise ProofError("the answer is too large to be read")
-    return [(str(k), str(v)) for k, v in headers], (body or b"").decode("utf-8", "replace")
+    headers = accounts.hidden(accounts.mine(), [[str(k), str(v)] for k, v in headers])
+    return [(k, v) for k, v in headers], accounts.shown((body or b"").decode("utf-8", "replace"))
 
 
 def _match(answer, headers: list, text: str, pattern: Optional[str]) -> Optional[str]:

@@ -17,12 +17,13 @@ from blackwall.proof.flows import (
     _body_params, _headers_of, _inserted, _params_of, _plain_value, _scrub, _session_identity, _shown, describe_diff,
     describe_state_diff, one_param_variant,
 )
+from blackwall.agentpolicy import accounts
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
 from blackwall.proof.markers import other_charset
 from blackwall.proof.planning import _owner_rows
 from blackwall.proof.replay import (
-    GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _len_close, _ok, _page_similarity, _text,
+    GONE, NOT_RUN, REWRITTEN, Replayer, Rewritten, WITNESS_SIMILARITY, _body, _fail, _failed, _holds, _len_close, _ok, _page_similarity, _text,
 )
 from blackwall.proof.smuggle_run import run_smuggling
 from blackwall.proof.fileread_run import run_file_read
@@ -116,7 +117,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
         d = rp.replay(fid)
         if (err := _failed(d)):
             return _fail(f"replay {n} of flow {fid} got no complete response: {err}", rp) | extra
-        if marker not in _text(d):
+        if not _holds(d, marker):
             if (why := _in_other_charset(marker, d)):          # it is there: not GONE
                 return _fail(f"the response of replay {n} of flow {fid} {why}", rp) | extra
             return _fail(f"marker not found in the response body of replay {n} of flow {fid}", rp) | extra | GONE
@@ -134,7 +135,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             c = rp.replay(cid)
             if (err := _failed(c)):
                 return _fail(f"control replay {n} of flow {cid} got no complete response: {err}", rp) | extra
-            if marker in _text(c):
+            if _holds(c, marker):
                 if refl:
                     return _fail(f"marker also found in the control flow {cid} replay {n}: it does not depend on the "
                                  f"payload", rp) | extra
@@ -152,7 +153,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             o = rp.replay(oid)
             if (err := _failed(o)):
                 return _fail(f"owner replay {n} of flow {oid} got no complete response: {err}", rp) | extra
-            if marker not in _text(o):
+            if not _holds(o, marker):
                 if (why := _in_other_charset(marker, o)):
                     return _fail(f"replay {n} of the owner flow {oid} {why}", rp) | extra
                 return _fail(f"marker not found in replay {n} of the owner flow {oid}: the owner's own view must show "
@@ -161,7 +162,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
             if (err := _failed(oa)):
                 return _fail(f"the owner flow {oid} sent with the exploit identity (round {n}) got no complete response: "
                              f"{err}", rp) | extra
-            if marker in _text(oa):
+            if _holds(oa, marker):
                 return _fail(f"the owner flow {oid} sent with the exploit identity's session (round {n}) shows the "
                              f"marker too: this data appears to belong to the identity that requests it (its own view "
                              f"shows it), so seeing it is no access bug. " + OWNER_HOWTO, rp) | extra
@@ -182,7 +183,7 @@ def _replay_marker(p: dict, rp: Replayer) -> dict:
                 if oc["status_code"] // 100 != 2:
                     return _fail(f"the owner flow {oid} sent with the control identity's session answered "
                                  f"{oc['status_code']}: " + CONTROL_NOT_LOGGED_IN, rp) | extra
-                if marker in _text(oc):
+                if _holds(oc, marker):
                     return _fail(f"the owner flow {oid} sent with the control identity's session shows the marker: the "
                                  f"control identity sees this data as its own; the control must be a third account",
                                  rp) | extra
@@ -546,7 +547,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         d, bad = read(n)
         if bad:
             return bad
-        first_reads.append(_text(d))
+        first_reads.append(accounts.shown(_text(d)))
         if marker not in first_reads[-1]:
             continue
         if n > 1:
@@ -564,15 +565,15 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     extra["action_statuses"] = {"control": ctl["status_code"]}
     # The control's own answer must not hold the marker either: then the action path itself prints it, with or
     # without the exploit parameter.
-    if marker in _text(ctl):
+    if _holds(ctl, marker):
         return _fail(f"the marker is in the response of the control action (flow {cid}): it does not depend on "
                      f"the exploit parameter", rp) | extra
     for n in range(before + 1, 2 * before + 1):
         d, bad = read(n)
         if bad:
             return bad
-        first_reads.append(_text(d))
-        if marker in _text(d):
+        first_reads.append(accounts.shown(_text(d)))
+        if _holds(d, marker):
             return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
                          f"({extra['diff']})", rp) | extra
     exp, bad = act(aid, "exploit")
@@ -585,13 +586,13 @@ def _state_change(p: dict, rp: Replayer) -> dict:
     # Allowed, but recorded: the marker is not in any request (checked before), so it is not an echo of the input;
     # an exploit that answers with the new state (a profile JSON with the admin flag) is normal. The proof stands
     # on the separate reads below, and the human sees the flag.
-    extra["marker_in_exploit_response"] = marker in _text(exp)
+    extra["marker_in_exploit_response"] = _holds(exp, marker)
     late = 2 * before + 1
     for n in range(late, late + after):
         d, bad = read(n)
         if bad:
             return bad
-        if marker not in _text(d):
+        if not _holds(d, marker):
             if (why := _in_other_charset(marker, d)):
                 return _fail(f"check {n} (flow {kid}) {why}", rp) | extra
             return _fail(f"marker not found in check {n} (flow {kid}) after the exploit action (flow {aid})"
@@ -606,7 +607,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         d, bad = read(5)
         if bad:
             return bad
-        if marker in _text(d):
+        if _holds(d, marker):
             return _fail("the marker is still there after the second reset (check 5): it is not caused by the exploit "
                          "(a reset that does not undo it, or a page that follows time / request count)", rp) | extra
         e2, bad = act(aid, "exploit (2nd round)")
@@ -617,7 +618,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         d, bad = read(6)
         if bad:
             return bad
-        if marker not in _text(d):
+        if not _holds(d, marker):
             return _fail("the marker does not come back when the exploit is sent first (check 6): it follows the "
                          "request count / order, not the exploit", rp) | extra
     else:

@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable, Optional
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from blackwall import config, db, httpsend
+from blackwall.agentpolicy import accounts
 from blackwall.htmlread import unescape
 from blackwall.proof.base import ProofError
 
@@ -164,7 +165,8 @@ def bind_reason(a_id: int, a, b_id: int, b) -> Optional[str]:
 
 
 def _scrub(text: str) -> str:
-    return "".join(c if c.isprintable() else "?" for c in text)[:120]
+    """For a reason. (A hunt's: what it may not read is taken out first, half a value would not be recognised.)"""
+    return "".join(c if c.isprintable() else "?" for c in accounts.shown(text))[:120]
 
 
 def _params_of(row) -> dict[str, tuple]:
@@ -391,6 +393,7 @@ def _plain_value(row, pname: str) -> str:
 def _shown(pname: str, value: str, orig: Optional[str]) -> str:
     """``value`` for a reason / approval text. A cookie's original value may be a session token: for ``cookie:``
     parameters the start ``value`` shares with the original is shown as '…' (the condition added to it stays)."""
+    value, orig = accounts.shown(value), orig and accounts.shown(orig)
     if pname.startswith("cookie:") and orig:
         n = len(os.path.commonprefix([value, orig]))
         if n:

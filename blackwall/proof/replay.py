@@ -12,6 +12,7 @@ from typing import Callable, NamedTuple, Optional
 from urllib.parse import urlsplit
 
 from blackwall import active, db
+from blackwall.agentpolicy import accounts
 from blackwall.proof.base import MAX_BODY, REQUEST_TIMEOUT_S, Stop, TOTAL_CAP_S
 from blackwall.proof.flows import (
     _params_of, _plain_values, _scrub, _session_identity, one_param_variant, state_param_diff, wire_path,
@@ -231,6 +232,12 @@ def _body(detail: dict) -> bytes:
 def _text(detail: dict) -> str:
     """The response BODY (headers are never searched)."""
     return _body(detail)[:MAX_BODY].decode("utf-8", "replace")
+
+
+def _holds(detail: dict, marker: str) -> bool:
+    """Is ``marker`` in the response body, as the agent gets it? (The marker is its choice: on the stored text the outcome would
+    tell a hunt what is hidden from it.)"""
+    return marker in accounts.shown(_text(detail))
 
 
 def _failed(detail: dict) -> Optional[str]:

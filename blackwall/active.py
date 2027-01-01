@@ -588,6 +588,7 @@ class Resp:
     req: Optional[httpx.Request] = None
     raw: Optional[httpx.Response] = field(default=None, repr=False)
     hist_id: Optional[int] = None      # History id when the sender already stored this exchange
+    shown: Optional[str] = None        # ``text`` as a hunt may read it, when that is less (agentpolicy.accounts.View)
 
     def header(self, name: str) -> str:
         n = name.lower()

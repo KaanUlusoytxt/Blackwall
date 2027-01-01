@@ -152,8 +152,8 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
     same endpoint and parameter names (``active.request_key``): info["merged_duplicates"] (an agent is told of
     in-scope hosts only, not that a flow on another host exists); in host mode those of them that have other values than the requests seen before.
     ``rank`` (request headers -> number, the authorization tester's): in host mode the request with the highest one
-    stands for its endpoint, the newest among equals. ``mask_url`` (agent callers): path_prefix is
-    compared with the path as the agent reads it, so that it cannot be used to guess a masked password."""
+    stands for its endpoint, the newest among equals. ``mask_url`` (agent callers; the path, the request's owner):
+    path_prefix is compared with the path as the agent reads it, so that it cannot be used to guess a masked password."""
     out: list = []
     seen: dict[str, list] = {}      # key -> [index in out, rank, digests of the requests seen (host mode)]
     ranked = rank is not None and not body.flow_ids
@@ -192,8 +192,8 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
         args: list[Any] = [body.host, *_SCAN_SKIP_SOURCES]
         if body.path_prefix and body.path_prefix != "/":
             if mask_url is not None:
-                conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
-            cond, more = db.path_filter("path" if mask_url is None else "bw_mask_url(path)", body.path_prefix,
+                conn.create_function("bw_mask_url", 2, mask_url, deterministic=True)
+            cond, more = db.path_filter("path" if mask_url is None else "bw_mask_url(path, owner)", body.path_prefix,
                                         body.path_segment)
             where += f" AND {cond}"
             args += more

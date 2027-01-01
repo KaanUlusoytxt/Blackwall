@@ -11,6 +11,7 @@ from typing import Optional
 from urllib.parse import unquote, unquote_plus
 
 from blackwall import db
+from blackwall.agentpolicy import accounts
 from blackwall.proof.base import Stop
 from blackwall.proof.flows import _body_params, _cookie_spans, _headers_of, _json_leaves, _params_of, _session_identity
 
@@ -55,7 +56,8 @@ def _request_variants(r) -> list[str]:
 
 
 def marker_in_request(r, marker: str) -> bool:
-    m = marker.lower()
+    """(A hunt: in the request without what the engine added for an account, or a refusal would tell that letter by letter.)"""
+    r, m = accounts.seen_row(r), marker.lower()
     if any(m in v for v in _request_variants(r)):
         return True
     raw = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")])
@@ -103,7 +105,7 @@ def _sent_rows(a, owner_key: Optional[str], idents: list, cols: str = "id, url, 
         for r in conn.execute(q, args):
             if owner_key is None and _session_identity(r) not in idents:
                 continue
-            yield r
+            yield accounts.seen_row(r) if owner_key is not None and not ownerless else r
     finally:
         conn.close()
 

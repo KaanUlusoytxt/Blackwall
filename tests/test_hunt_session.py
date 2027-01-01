@@ -135,13 +135,14 @@ def test_two_working_sessions_start_although_every_page_differs_a_little(lab):
     r = lab.mint(a, b)
     assert r.status_code == 200 and r.json()["sessions"] == [{"name": "A", "flow_id": a}, {"name": "B", "flow_id": b}]
     assert ALICE not in r.text and BOB not in r.text
-    assert agentpolicy.status(r.json()["id"])["requests"]["used"] == 4          # each with the session and without
-    assert [(x["summary"]["session"], x["requests"]) for x in _audit(lab) if x["tool"] == "session_check"] == [("B", 2), ("A", 2)]
+    assert agentpolicy.status(r.json()["id"])["requests"]["used"] == 6          # each with the session, a broken one and the other one
+    assert [(x["summary"]["session"], x["requests"]) for x in _audit(lab) if x["tool"] == "session_check"] == \
+        [("B", 1), ("A", 1), ("B", 2), ("A", 2)]
 
 
 def test_a_recorded_request_that_asks_only_for_changes_starts_too(lab):
     lab.site.pages["/p"] = lambda req: Srv.reply(b"", "304 Not Modified") if b"if-none-match" in req.lower() else \
-        Srv.reply(f"<p>{'orders of alice' if lab.site.sid(req) else 'please log in'}: {TEXT if lab.site.sid(req) else ''}</p>".encode())
+        Srv.reply(f"<p>{'orders of alice' if lab.site.sid(req) == ALICE else 'please log in'}: {TEXT if lab.site.sid(req) == ALICE else ''}</p>".encode())
     fid = lab.user("/p", ALICE, headers=[["If-None-Match", '"x"']])
     assert lab.mint(fid).status_code == 200
 
@@ -171,7 +172,7 @@ REFUSED = {
     "404": (lambda lab: lab.user("/404", ALICE), "answered with 404"),
     "500": (lambda lab: lab.user("/500", ALICE), "answered 500"),
     "only a bot check": (lambda lab: lab.user("/account", "", headers=[["Cookie", "cf_clearance=abcdef0123456789"]]), "only bot-check cookies"),
-    "only analytics": (lambda lab: lab.user("/account", "", headers=[["Cookie", "_ga=GA1.2.1234567890.1234567890"]]), "no Cookie or Authorization"),
+    "only analytics": (lambda lab: lab.user("/account", "", headers=[["Cookie", "_ga=GA1.2.1234567890.1234567890"]]), "no Cookie, Authorization or other header"),
 }
 
 
@@ -318,7 +319,7 @@ def test_run_authz_endpoint_holds_the_limit_itself(lab, monkeypatch):
     from blackwall.agentpolicy import authz_plan
     b, theirs = lab.user(sid=BOB), lab.user("/orders")
     h = lab.start(b)
-    monkeypatch.setattr(authz_plan, "replayed", lambda bases, priv, use=True, real=accounts.replayed: real(bases, priv) if use else bases)
+    monkeypatch.setattr(authz_plan, "replayed", lambda bases, priv, use=True, real=accounts.replayed: real(bases, priv) if use else (bases, [], []))
     r = h.c.post("/api/authz", json={"flow_ids": [theirs], "low_from_flow_id": b})
     assert r.status_code == 403 and "give priv_from_flow_id" in r.json()["detail"] and not lab.seen()
 
@@ -657,9 +658,9 @@ def test_an_answer_that_comes_after_the_end_of_the_token_is_cleaned_too(lab):
 
 
 def test_ids_and_words_that_a_cookie_repeats_stay_readable():
-    h = [("Cookie", "sid=s.1122334455667788; user_id=10001234; auth_user=10001234; mail=a.b%40example.test; theme=dark-mode; session=abcdefghijkl")]
+    h = [("Cookie", "sid=s.1122334455667788; user_id=10001234; auth_user=10001234; mail=a.b%40example.test; theme=dark-mode; session=abcdefghijklmnop")]
     a = accounts.Account("A", {"id": 1, "url": "http://t.example.test/a", "req_headers": json.dumps(h)})
-    text = "user 10001234 a.b@example.test uses dark-mode: s.1122334455667788 abcdefghijkl"
+    text = "user 10001234 a.b@example.test uses dark-mode: s.1122334455667788 abcdefghijklmnop"
     got = accounts.hidden([a], {"body": text, "req_headers": [list(h[0]), ["X-Id", "10001234"]], "sent_raw": "s.11\r\n 22", "sent_request_hex": "73 2e"})
     assert got["sent_raw"] is None and got["sent_request_hex"] is None          # cut up there, and read by nobody
     assert got["body"] == "user 10001234 a.b@example.test uses dark-mode: «session A» «session A»"

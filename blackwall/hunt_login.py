@@ -4,13 +4,14 @@ account (``check``): an error, a limit or a page that changed for everybody is n
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Optional
 
 from fastapi import HTTPException
 
 from blackwall import active, agentpolicy, authz, config, db, project, proof
-from blackwall.agentpolicy.accounts import Account, _pairs
+from blackwall.agentpolicy.accounts import _PLAIN, Account, _bare, _carries, _cookies, _csrf, _pairs, _session_name
 from blackwall.proof import kinds, planning, replay, retesting
 from blackwall.proof.flows import shared_login
 
@@ -45,25 +46,60 @@ def bind(key: str, target: str, wanted: list[tuple[str, int]]) -> None:
             raise ValueError(f"{where} is not a GET without a body, so it cannot be repeated to see whether the session still "
                              "works. Choose the request of a page that only a logged-in user gets, such as the account page")
         try:
-            authz.borrowed_session(fid, row["url"], _pairs(json.loads(row["req_headers"] or "[]")), target)
+            headers = _pairs(json.loads(row["req_headers"] or "[]"))
+            authz.borrowed_session(fid, row["url"], headers, target, names=[k for k, _ in headers if authz.credential_header(k)])
         except ValueError as exc:
             raise ValueError(f"{where}: {exc}. Choose the request of a page that you opened while logged in")
         a = Account(name, row)
-        if not a.telling and "authorization" not in a.other:
-            raise ValueError(f"{where}: it has no Cookie or Authorization header that could be a login. Choose the request of a "
+        if not a.telling and not a.login:
+            raise ValueError(f"{where}: it has no Cookie, Authorization or other header that could be a login. Choose the request of a "
                              "page that you opened while logged in")
         for b in accounts:
             same = a.telling == b.telling and all(a.past[n] & b.past[n] for n in a.telling) and \
-                a.other.get("authorization") == b.other.get("authorization")
+                a.login == b.login
             if same or shared_login(a.row, b.row):
                 raise ValueError(f"sessions {b.name} and {a.name} (requests {b.flow_id} and {fid}) are the same login. Log in with "
                                  "the second account in a separate browser profile, and choose a request of each")
-        a.page = stored
+        a.page = a.recorded_page = stored
         accounts.append(a)
         ok, why = _alive(a, start=True)
         if not ok:
             raise ValueError(f"{where}: {why}")
         a.good, a.seen = a.rows, time.time()
+    if len(accounts) == 2:
+        _two_users(*accounts)
+
+
+_WORD = re.compile(r"[\w.@+-]+")
+
+
+def _words(d: dict) -> set[str]:
+    """What an answer says: its words and numbers, without random values."""
+    return {w for w in _WORD.findall(replay._text(d)) if all(_PLAIN.fullmatch(p) for p in re.split(r"[^A-Za-z0-9]+", w))}
+
+
+def _two_users(a: Account, b: Account) -> None:
+    """Each page is asked for with the other session too: what only its own one is shown tells the two users apart (``Account.own``,
+    ``theirs``). ValueError when neither page shows a difference."""
+    alike = []
+    for x, y in ((a, b), (b, a)):
+        headers = [h for h in x.headers if not _carries(h[0].lower())] + [h for h in y.renewed(x.url, y.headers) if _carries(h[0].lower())]
+        try:
+            d = _get(x, headers)
+        except HTTPException:
+            return                      # (an error is no answer)
+        finally:
+            agentpolicy.audit_extra("session_check", x.name, 1, kind="session")
+        if replay._failed(d) or not 200 <= d["status_code"] < 300:
+            continue
+        recorded, now, got = _words(x.recorded_page), _words(x.page), _words(d)
+        own, theirs = recorded & now - got, got - recorded - now
+        x.own, x.theirs = ({w for w in s if re.search(r"[^\W\d_]{3}", w)} for s in (own, theirs))
+        alike.append(not own)
+    if alike == [True, True]:
+        raise ValueError(f"sessions {a.name} and {b.name} (requests {a.flow_id} and {b.flow_id}) are shown the same pages, so they are the "
+                         "same user, or the pages do not say who is logged in. Log in with the second account in a separate browser "
+                         "profile, and choose a request of each to a page that names its user, such as the account page")
 
 
 def check(a: Account) -> tuple[Optional[bool], str]:
@@ -147,57 +183,95 @@ def _same(a: dict, b: dict) -> bool:
     return a["status_code"] == b["status_code"] and _place(a) == _place(b) and kinds._same_answer(a, b)
 
 
-def _alive(a: Account, start: bool = False) -> tuple[Optional[bool], str]:
-    """Is the session of ``a`` logged in? Its request is sent with the session and without one: the two answers must be
-    different pages by the proofs' comparison, which looks past tokens and numbers that change. ``start``: the page must still be
-    the recorded one. Later one request is enough: the answer is the page of before (the run itself may have changed a part of it),
-    or what a visitor got at the start, or neither. Returns (True / False / None: not known, the reason)."""
+def _get(a: Account, headers: list) -> dict:
+    """The answer to the account's request with these headers."""
     from blackwall.web import app as eng
+    agentpolicy.charge_extra("session_check")
+    headers = [[k, v] for k, v in headers if k.lower() not in authz.CONDITIONAL_HEADERS]
+    return eng.api_repeater_send(planning.request_of({**a.row, "req_headers": json.dumps(headers)}, CHECK_TIMEOUT_S))
+
+
+def _broken(a: Account) -> list[tuple[str, str]]:
+    """The headers of its request with another value in place of each login. The rest (language, currency, consent) stays, or the
+    page would change for another reason than the login."""
+    out = []
+    for k, v in a.renewed(a.url, a.headers):
+        if k.lower() == "cookie":
+            v = "; ".join(f"{n}={'x' if n in a.telling else ''}{c}" for n, c in _cookies(v))
+        elif k.lower() in a.other and not _csrf(k):
+            v = v.removesuffix(_bare(v)) + "x" + _bare(v)
+        out.append((k, v))
+    return out
+
+
+def _alive(a: Account, start: bool = False) -> tuple[Optional[bool], str]:
+    """Is the session of ``a`` logged in? Its request is sent with the session and with a broken one (``_broken``; without one when
+    the site only answers that with an error, or when no name says which value is the login): the two answers must be different pages by the proofs' comparison, which looks past
+    tokens and numbers that change. ``start``: the page must still be the recorded one. Later one request is enough: the answer is
+    the page of before (the run itself may have changed a part of it), or what the broken session got at the start, or the page of
+    the other account, or neither. Returns (True / False / None: not known, the reason)."""
     count = 0
 
-    def answer(row: dict) -> dict:
+    def answer(headers: list) -> dict:
         nonlocal count
-        agentpolicy.charge_extra("session_check")
         count += 1
-        headers = [[k, v] for k, v in json.loads(row["req_headers"]) if k.lower() not in authz.CONDITIONAL_HEADERS]
-        return eng.api_repeater_send(planning.request_of({**row, "req_headers": json.dumps(headers)}, CHECK_TIMEOUT_S))
+        return _get(a, headers)
+
+    def shows(now: dict, other: dict) -> set[str]:
+        """A small part of a large page may still tell them apart: what the page said then, now and each time it is asked for, and
+        never with the broken session (asked in turns, so that it is no clock and no random choice)."""
+        own = _words(a.recorded_page) & _words(now) - _words(other)
+        for _ in range(2):
+            own = own if own and own <= _words(answer(a.renewed(a.url, a.headers))) and not own & _words(answer(_broken(a))) else set()
+        return own
+
+    def no_answer(d: dict) -> bool:
+        return bool(replay._failed(d)) or d["status_code"] in (400, 429) or d["status_code"] >= 500
 
     def seen(d: dict) -> active.Resp:
         return active.Resp(d["status_code"], replay._text(d), _pairs(d["resp_headers"]), 0.0)
     advice = "Choose the request of a page that only a logged-in user gets, such as the account page"
     again = "Log in again and choose a new request of a page that only a logged-in user gets"
     try:
-        logged_in = answer({**a.row, "req_headers": json.dumps(a.renewed(a.url, a.headers))})
+        logged_in = answer(a.renewed(a.url, a.headers))
         if why := replay._failed(logged_in):
             return None, f"the page could not be read ({why}), so the session could not be checked. Try again"
         status, page = logged_in["status_code"], seen(logged_in)
         if (start or status != 403) and authz.session_stale(page) or authz.login_page_now(page, seen(a.page)):     # (403: a block, too)
             return False, f"the site no longer accepts this session (it answered {status} or its login page)" + (f". {again}" if start else "")
-        if not start and a.away and _same(logged_in, a.away):
+        said = len(a.shows & _words(logged_in)) * 2 if a.shows else 0
+        if not start and a.away and not said and _same(logged_in, a.away):
             return False, f"its page is answered as for a visitor who is not logged in ({status})"
         if status == 429 or status >= 500:
             return None, f"the site answered {status}, so the session could not be checked. Try again later"
         if not 200 <= status < 300:
             return False if start else None, (f"the request is answered with {status} and not with a page, which says nothing about the "
                                               f"session. {advice}")
-        if not start and not _as_before(a, logged_in):
+        if not start and a.own and a.theirs and a.theirs <= (words := _words(logged_in)) and not a.own & words:
+            return False, "its page is now the one of the other account"
+        if not start and not said >= len(a.shows) > 0 and not _as_before(a, logged_in):
             return None, "its page is another one than before, so it is not clear whether the session still works"
         if start and 200 <= (a.page["status_code"] or 0) < 300 and replay._body(a.page) and replay._known_text(
                 replay._words(replay._body(a.page), []), [replay._words(replay._body(logged_in), [])]) < 0.5:
             return None, ("the page is no longer the one in History, so it is not clear that the session still works. Open the page "
                           "again and choose that new request")
         if start:
-            a.away = other = answer(retesting._as_guest(a.row))
+            other = answer(_broken(a))
+            named = "authorization" in a.login or any(_session_name(n) for n in a.telling)
+            if no_answer(other) or not named and kinds._same_answer(logged_in, other):       # (it may be none of those broken)
+                other = answer(_pairs(json.loads(retesting._as_guest(a.row)["req_headers"])))
+            a.away = other
             if replay._failed(other) or other["status_code"] == 429 or other["status_code"] >= 500:
                 return None, "the same page without the session could not be read, so the session could not be checked. Try again"
-            if kinds._same_answer(logged_in, other):
+            alike = kinds._same_answer(logged_in, other)
+            a.shows = shows(logged_in, other) if alike else set()
+            if alike and not a.shows:
                 return False, ("the site gives the same page without the session, so it is not clear that the session works. " + advice)
         rows, kind = agentpolicy.accounts.given(a, a.rows, a.url, logged_in["resp_headers"])
         if kind in ("login", "cookie"):         # (the account's own page brought them)
             a.adopt(rows)
             a.rolls = a.rolls or kind == "login"
-        if start and a.away["status_code"] // 100 == 2 and not kinds._same_answer(logged_in, answer(
-                {**a.row, "req_headers": json.dumps(a.renewed(a.url, a.headers))})):
+        if start and a.away["status_code"] // 100 == 2 and not a.shows and not kinds._same_answer(logged_in, answer(a.renewed(a.url, a.headers))):
             return None, f"the page is another one each time, so it says nothing about the session. {advice}"
         a.page = logged_in
         return True, "logged in"

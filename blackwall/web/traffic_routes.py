@@ -51,6 +51,7 @@ def api_flows(
         cfg_a, ui_filter = config.load(), host_filter
         host_filter = lambda h: (config.host_in_strict_scope(h, cfg_a)  # noqa: E731
                                  and (ui_filter is None or ui_filter(h)))
+    view = agentpolicy.accounts.view()
     conn = db.connect()
     try:
         load, storage = (None, None) if agent else (db.project_load(conn), db.storage_state(conn))
@@ -64,8 +65,10 @@ def api_flows(
             host=host, port=port, path_prefix=path_prefix, path_segment=path_segment, after_id=after_id, exclude=exclude,
             mask_body=agentpolicy.search_text if agent else None,
             mask_url=agentpolicy.mask_url if agent else None,
-            mask_headers=(lambda h: agentpolicy.accounts.search_headers(agentpolicy.search_headers(h))) if agent else None,
+            mask_headers=agentpolicy.search_headers if agent else None, view=view,
             row_filter=_agent_may_read_flow if agent else None)
+        if view is not None:
+            flows = view.rows(conn, flows)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
@@ -92,8 +95,11 @@ def api_coverage(host: Optional[str] = None, untested_only: bool = False,
                              include_options=include_options, offset=offset, host_filter=_agent_may_read if agent else None,
                              row_filter=_agent_may_read_flow if agent else None,
                              hide=(lambda text: _oast_is_hidden(hidden, text)) if hidden else None)
+        view = agentpolicy.accounts.view()
         for e in out["endpoints"] if agent else ():
             e["path"] = agentpolicy.mask_url(e["path"])         # ";password=" is part of the path
+            if view is not None:
+                e["path"] = view.text(e["path"], None)
         return out
     finally:
         conn.close()
@@ -286,6 +292,7 @@ def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000
         flows = db.ws_list_flows(conn, host=host or None, limit=None if netguard.agent_ctx.get() else (limit or None))
     finally:
         conn.close()
+    view = agentpolicy.accounts.view()
     if netguard.agent_ctx.get():       # an agent lists only connections to hosts in its strict scope
         flows = [f for f in flows if _agent_may_read_flow(f)][:limit or None]
     hidden = _oast_hidden_for_caller()
@@ -293,12 +300,15 @@ def api_ws_flows(host: Optional[str] = None, limit: int = Query(0, ge=0, le=1000
         flows = [f for f in flows if not _oast_is_hidden(hidden, json.dumps(f, default=str))]
     if netguard.agent_ctx.get():       # password values in a URL query are masked for an agent
         flows = [agentpolicy.mask_flow_url(f) for f in flows]
+    if view is not None:               # (no connection has an owner)
+        flows = [view.all_of(f) for f in flows]
     return {"flows": flows}
 
 
 @router.get("/api/ws/flows/{flow_id}/messages")
 def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0, le=1000),
                     q: Optional[str] = None):
+    view = agentpolicy.accounts.view()
     conn = db.connect()
     try:
         if netguard.agent_ctx.get():   # an agent reads only connections to hosts in its strict scope
@@ -307,7 +317,7 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
                 return {"messages": []}    # same answer as an unknown connection id
         # an agent's q matches a client message as it is shown masked (no oracle for a password)
         msgs = db.ws_list_messages(conn, flow_id, after_id=after_id, limit=limit or None, q=q or None,
-                                   mask_c2s=agentpolicy.search_text if netguard.agent_ctx.get() else None)
+                                   mask_c2s=agentpolicy.search_text if netguard.agent_ctx.get() else None, view=view)
     finally:
         conn.close()
     hidden = _oast_hidden_for_caller()
@@ -315,6 +325,8 @@ def api_ws_messages(flow_id: str, after_id: int = 0, limit: int = Query(0, ge=0,
         msgs = [m for m in msgs if not _oast_is_hidden(hidden, json.dumps(m, default=str))]
     if netguard.agent_ctx.get():       # c2s password values are masked for an agent (History keeps them)
         msgs = [agentpolicy.mask_ws_message(m) for m in msgs]
+    if view is not None:
+        msgs = [view.all_of(m) for m in msgs]
     return {"messages": msgs}
 
 

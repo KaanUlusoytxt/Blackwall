@@ -188,6 +188,11 @@ def api_browse(b: BrowseIn):
     finally:
         agentpolicy.audit_page(b.url, count.sent)
     out["requests_sent"] = count.sent
+    mine = agentpolicy.accounts.mine()
+    if mine:                                    # (before it is cut: half a value would not be recognised)
+        out = agentpolicy.accounts.hidden(mine, out, "…")
+        if "text" in out:
+            out["text"] = out["text"][:b.max_text]
     return _bounded(_masked(out))
 
 
@@ -250,10 +255,10 @@ def _visit(h: headless.Headless, b: BrowseIn, cookies: Any, out: dict) -> None:
             try:
                 value = h.script(b.script)
                 text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-                out["script_value"] = value if len(text) <= MAX_TEXT else f"{text[:MAX_TEXT]}\n\n...[cut: {len(text)} characters; return less from the script]"
+                out["script_value"] = value if len(text) <= MAX_TEXT else f"{agentpolicy.accounts.shown(text)[:MAX_TEXT]}\n\n...[cut: {len(text)} characters; return less from the script]"
             except (headless.HeadlessError, cdp.CDPError) as exc:       # (a promise that never ends, a value that is no JSON)
                 out["script_error"] = str(exc)
-        out |= h.state(b.max_text, MAX_ELEMENTS)
+        out |= h.state(2 * MAX_TEXT if agentpolicy.accounts.mine() else b.max_text, MAX_ELEMENTS)
     except (headless.HeadlessError, cdp.CDPError) as exc:
         out["error"] = h.ended or f"the page does not answer: {exc}"
     if problem:

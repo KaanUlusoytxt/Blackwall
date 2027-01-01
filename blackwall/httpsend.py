@@ -561,6 +561,14 @@ def _next_hop(client: Union[httpx.Client, httpx.AsyncClient], req: httpx.Request
     value = cookies.header_for(nxt.url)
     if value:
         headers.append((b"Cookie", value))
+    from blackwall import authz
+    from blackwall.agentpolicy import accounts
+    if accounts.mine() and authz.origin_of(str(nxt.url)) != authz.origin_of(str(req.url)):
+        drop, in_body = accounts.leaves([(k.decode("latin-1"), v.decode("latin-1")) for k, v in headers], nxt.content)
+        if in_body:
+            resp.extensions["bw_redirect_note"] = "redirect not followed: it would take a value of the account's session to another origin"
+            return None
+        headers = [(k, v) for k, v in headers if k.decode("latin-1").lower() not in drop]
     if why := _agent_must_ask(req, nxt, headers):
         resp.extensions["bw_redirect_note"] = f"redirect not followed: {why}; send that one as a call of its own"
         return None

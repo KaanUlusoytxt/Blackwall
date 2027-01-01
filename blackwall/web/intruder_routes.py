@@ -447,6 +447,7 @@ async def _attack(job_id: str) -> None:
                         raise PermissionError(OTHER_HOST_WHY)
                     async with loan.turn(job["concurrency"] == 1) if loan else contextlib.nullcontext():
                         if loan:
+                            url, headers, body = loan.filled(url, headers, body)
                             headers = await loan.put_on(url, headers)
                         resp, _req, sent_raw, notes = await session.send_async(
                             client, tool="intruder", method=method, url=url, headers=headers,
@@ -468,12 +469,13 @@ async def _attack(job_id: str) -> None:
                     went = (resp.history or [resp])[0].http_version        # HTTP/2 is negotiated with the target
                     if version and (version in _HTTP2) != (went in _HTTP2):
                         result["error"] = f"the request went out as {went}, not as written ({version})"
-                    text = resp.text
+                    shown = agentpolicy.accounts.shown      # (a hunt searches what it is shown)
+                    text = shown(resp.text)
                     # grep-match: search each string in the response BODY (before truncation)
                     if grep_terms:
                         result["grep"] = [(t in text) for t in grep_terms]
                     if job["extract"] or job["recursive"]:
-                        full = session.response_text(resp)
+                        full = shown(session.response_text(resp))
                         # off the event loop: a slow pattern is cut by payloads' time limit, not by freezing the engine
                         got = await asyncio.to_thread(lambda: [payloads.extract_ex(rx, full) for rx in job["extract"]])
                         result["extract"] = [v for v, _ in got]

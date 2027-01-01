@@ -542,12 +542,14 @@ def iter_flows(
     mask_body=None,                            # callable(stored request body) -> text searched by body_q
     mask_url=None,                             # callable(url or path) -> text searched by q / path filters
     mask_headers=None,                         # callable(stored headers JSON) -> text searched by body_q
+    view=None,                                 # a hunt's: what it may read of a text (agentpolicy.accounts.View)
 ) -> Iterator[dict]:
     """Summary rows for the History table (bodies excluded), with filters.
 
     ``mask_body`` / ``mask_url`` / ``mask_headers`` (agent callers): the searches and path filters run on what the
     caller is shown (password values masked), not on the stored text; they are SQLite functions,
-    so limit / offset / after_id page exactly as without them."""
+    so limit / offset / after_id page exactly as without them. ``view``: the same for the sessions a hunt does not see; it costs
+    more, so body_q asks it only about what holds the text at all."""
     where, args = [], []
     body_col, url_col, path_col = "CAST(req_body AS TEXT)", "url", "path"
     req_hdr_col, resp_hdr_col = "req_headers", "resp_headers"
@@ -561,11 +563,23 @@ def iter_flows(
     if mask_url is not None:
         conn.create_function("bw_mask_url", 1, mask_url, deterministic=True)
         url_col, path_col = "bw_mask_url(url)", "bw_mask_url(path)"
+    if view is not None:
+        conn.create_function("bw_view", 2, view.text, deterministic=True)
+        conn.create_function("bw_view_headers", 2, view.headers, deterministic=True)
+        url_col, path_col = f"bw_view({url_col}, owner)", f"bw_view({path_col}, owner)"
     if q:
         like = _like(q)
         where.append("(" + " OR ".join(f"{c} LIKE ? ESCAPE '\\'" for c in (url_col, "host", "method", "note")) + ")")
         args += [like, like, like, like]
-    if body_q:
+    if body_q and view is not None:
+        like, esc, resp = _like(body_q), "ESCAPE '\\'", "COALESCE(resp_plain, resp_body)"
+        where.append("(" + " OR ".join([
+            f"{body_col} LIKE ? {esc} AND bw_view({body_col}, owner) LIKE ? {esc}",
+            f"(CAST({resp} AS TEXT) LIKE ? {esc} OR instr({resp}, CAST(? AS BLOB)) > 0) AND bw_view({resp}, owner) LIKE ? {esc}",
+            *(f"{raw} LIKE ? {esc} AND bw_view_headers({col}, owner) LIKE ? {esc}"
+              for raw, col in (("req_headers", req_hdr_col), ("resp_headers", resp_hdr_col)))]) + ")")
+        args += [like, like, like, body_q, like, like, like, like, like]
+    elif body_q:
         like, esc = _like(body_q), "ESCAPE '\\'"
         # LIKE ends at the first NUL of a binary body; instr looks at all of its bytes (upper / lower case as typed)
         where.append(f"({body_col} LIKE ? {esc} OR CAST(COALESCE(resp_plain, resp_body) AS TEXT) LIKE ? {esc}"
@@ -1009,10 +1023,10 @@ def ws_list_flows(conn: sqlite3.Connection, host: Optional[str] = None,
 
 def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0,
                      limit: Optional[int] = None, q: Optional[str] = None,
-                     mask_c2s=None) -> list[dict]:
+                     mask_c2s=None, view=None) -> list[dict]:
     """Messages of one WebSocket flow, oldest first; ``q`` is a plain-text match on the content.
     ``mask_c2s`` (agent callers): callable(stored content) -> text; ``q`` then matches a client
-    message as the caller is shown it (password values masked), not the stored text."""
+    message as the caller is shown it (password values masked), not the stored text. ``view``: see ``iter_flows``."""
     like = None if not q else _like(q)
     col = "CAST(content AS TEXT)"
     # LIKE ends at the first NUL of a binary message; instr looks at all of its bytes (upper / lower case as typed)
@@ -1021,6 +1035,9 @@ def ws_list_messages(conn: sqlite3.Connection, flow_id: str, after_id: int = 0,
         conn.create_function("bw_mask_body", 1, lambda b: (mask_c2s(b) or "").replace("\0", " "), deterministic=True)
         col = "(CASE WHEN direction='c2s' THEN bw_mask_body(content) ELSE CAST(content AS TEXT) END)"
         raw = f"(direction='s2c' AND {raw})"        # never the stored bytes of a client message: a masked password
+    if view is not None:
+        conn.create_function("bw_view", 2, view.text, deterministic=True)
+        col, raw = f"bw_view({col}, NULL)", "(? IS NULL AND 0)"
     rows = conn.execute(
         "SELECT * FROM ws_messages WHERE flow_id=? AND id>?"
         f" AND (? IS NULL OR {col} LIKE ? ESCAPE '\\' OR {raw})"
