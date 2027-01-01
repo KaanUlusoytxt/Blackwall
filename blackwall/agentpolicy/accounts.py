@@ -100,6 +100,7 @@ class Account:
         self.sure = True                            # ... and was that the last thing the site said about it?
         # (``due``) did an answer look logged out since the site was last asked; how many in a row; how often and when it was asked
         self.odd, self.in_a_row, self.asks, self.asked, self.patience = False, 0, 0, float("-inf"), ASK_IN_A_ROW
+        self.odd_at = 0.0                           # when an answer last looked so
         self.down: Optional[tuple[float, str]] = None       # since when it is logged out, and how that was seen
         self.known = {v for _n, v in recorded} | set(self.other.values()) | {_bare(v) for v in self.other.values()}
         self.known.discard("")
@@ -357,10 +358,24 @@ class Loan:
 
     async def over(self) -> Optional[str]:
         """After an answer: why the job ends, when the account turns out to be logged out."""
-        a = self.account
-        if a is not None and a.due():
+        return await fallen([self.account] if self.account else ())
+
+
+def used(requests: Iterable[tuple[str, Any]]) -> list[Account]:
+    """The accounts of the hunt in progress whose session one of these requests (url, headers) carries."""
+    accounts = mine() or ()
+    names = {a.name for u, h in requests if accounts and (a := _whose(accounts, u, h, past=True)[0]) is not None}
+    return [a for a in accounts if a.name in names]
+
+
+async def fallen(accounts: Iterable[Account]) -> Optional[str]:
+    """After an answer of a job that uses these: why it ends, when one turns out to be logged out."""
+    for a in accounts:
+        if a.due():
             await asyncio.to_thread(_ask, a)
-        return a.closed(mine() or ()) if a is not None and a.down else None
+        if a.down:
+            return a.closed(mine() or ())
+    return None
 
 
 def lend(flow_id: int, use: bool = True, to: Optional[str] = None) -> Loan:
@@ -503,7 +518,7 @@ def learn(method: str, url: str, sent, body: Optional[bytes], status: Optional[i
     rows, kind = given(a, base, url, got, typed)
     odd = _as_visitor(a, url, status, got, text)
     with _lock:
-        a.odd, a.in_a_row = a.odd or odd, a.in_a_row + 1 if odd else 0
+        a.odd, a.in_a_row, a.odd_at = a.odd or odd, a.in_a_row + 1 if odd else 0, time.time() if odd else a.odd_at
     if status != 403 and authz.session_stale(active.Resp(status, "", _pairs(got), 0.0)):
         with _lock:
             if not asked and a.doubt is None and a.fresh(a.url) != a.fresh(a.url, a.good):

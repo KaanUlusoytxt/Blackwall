@@ -259,6 +259,39 @@ FINISHING
 Call finish(summary) when you are done.
 """
 
+# -- accounts (blackwall hunt --session) --------------------------------------------------
+# Only a run with accounts gets this: without them the prompt stays the one of every run before, to the byte.
+_NO_SESSION = "Neither it nor crawl sends your session: what needs a login they do not see."
+_ACCOUNTS_PROMPT = """
+ACCOUNTS
+The operator logged in for you: the task names each account and the number of a request of it. You never see the cookies
+(they show as \u00absession A\u00bb) and you cannot log in again.
+- session_from_flow_id=<that number> sends a request with the account's session: in send_request, run_race, run_intruder,
+  browse_page, crawl and discover_content. In run_authz it is low_from_flow_id / priv_from_flow_id. send_raw has none.
+- A Cookie header of your own goes next to the session: {"Cookie": "TrackingId=x'"} tests that one cookie while logged in.
+- Start with what only a logged-in user sees: crawl with the session from the page of the account's request, then
+  get_sitemap. Most of what matters is there; then look at what the same pages give without a session.
+- Two accounts: look at B's own pages with B's session and note the ids in them and a text that only B has. Then request
+  B's object with A's session. When A gets it, that is an access bug. Proof: replay_marker with flow_id = A's request and
+  owner_flow_id = B's own view. Its control is a third login that must NOT get the data: if the site lets you register,
+  register one (use its session by the number of a request you sent with it). Without a third login, or when the third one
+  gets the data as well, the engine cannot prove it: record it without a proof, with A's request and B's own view in
+  flow_ids and B's text in evidence.
+- One account: an access bug is a candidate as well, unless you can register the others.
+- Change only data of these accounts and of those you registered. What would log an account out, change its password,
+  e-mail address or second factor, or delete it waits for a human ("pending approval"): leave it, it ends your access.
+- "account_state" in a result: that account is logged out and stays closed for the rest of the run. Record what you have
+  and go on with the other account or without a session.
+"""
+
+
+def system_prompt(accounts: Any = None) -> str:
+    """The run's system prompt; ``accounts``: [(name, flow id)] of ``--session``."""
+    if not accounts:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT.replace(_NO_SESSION, "It and crawl send a session when you name one (see ACCOUNTS).") + _ACCOUNTS_PROMPT
+
+
 # -- goal mode -----------------------------------------------------------------------
 _GOAL_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")      # control chars except tab / newline / CR
 
@@ -594,6 +627,7 @@ FINDING_STATUSES = ("proven", "candidate", "false_positive")
 # findings of other runs on a shared token never leak into this run's report.
 HUNT_RUN = "hunt-" + secrets.token_hex(4)
 ENGINE_TIMEOUT = 15.0
+LAST_LOOK_S = 90.0                 # ... and for asking the site about two accounts (hunt_login.CHECK_TIMEOUT_S each request)
 
 
 def fetch_engine_findings(env: dict | None = None) -> list[dict]:
@@ -647,13 +681,14 @@ def check_goal(target: str, flow_ids: list[int], text: str, pattern: str | None,
         return False, f"the engine could not check it ({type(exc).__name__})"
 
 
-def fetch_engine_status(env: dict | None = None, report: bool = False) -> dict:
-    """``GET /api/agent/status``: the run's budget usage, with ``report`` also the names the scope refused to it
-    (never raises; {} on any problem)."""
+def fetch_engine_status(env: dict | None = None, report: bool = False, last_look: bool = False) -> dict:
+    """``GET /api/agent/status``: the run's budget usage, with ``report`` also the names the scope refused to it, with ``last_look``
+    after the site was asked about the accounts (never raises; {} on any problem)."""
     try:
         base, client = _engine_client(env)
         with client as c:
-            r = c.get("/api/agent/status", params={"report": "true"} if report else None)
+            asks = {k: "true" for k, v in (("report", report), ("last_look", last_look)) if v}
+            r = c.get("/api/agent/status", params=asks or None, **({"timeout": LAST_LOOK_S} if last_look else {}))
         return r.json() if r.is_success and isinstance(r.json(), dict) else {}
     except (httpx.HTTPError, ValueError):
         return {}
@@ -1018,7 +1053,7 @@ def build_options(args: argparse.Namespace, findings: Findings, state: RunState,
         model=args.model,
         max_turns=max(1, args.max_turns - state.live_turns),       # (what the attempts before have left)
         max_budget_usd=max_usd - state.cost_before if max_usd is not None else None,
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt(getattr(args, "session", None)),
         cwd=args.out,
         tools=[],                                   # no built-in tools at all
         allowed_tools=list(ALLOWED_TOOLS),
@@ -1395,7 +1430,7 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
         f"- Target: {target}",
         f"- Stop reason: **{result['stop_reason']}**" + (f" ({result['error']})" if result["error"] else ""),
         f"- Turns: {result['turns']}",
-        *(f"- Account {s['name']}: the session of request {s['flow_id']}" for s in result.get("sessions") or ()),
+        *(f"- Account {s['name']}: the session of request {s['flow_id']}{_how_it_ended(s)}" for s in result.get("sessions") or ()),
         *([f"- Continued after stopping without finish(): {result['continuations']} time(s)"] if result.get("continuations") else []),
         *(["- **The target gave no answer at the end of the run.** Check that it is up: a request of the run may have been the "
            "cause. What was not tested by then is not covered."] if result.get("target_down") else []),
@@ -1469,6 +1504,13 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
     for f in cands:
         lines += _finding_lines(f, False)
     _atomic_write(path, "\n".join(lines))
+
+
+def _how_it_ended(s: dict) -> str:
+    """An account at the end of the run, for its line in the report."""
+    return {"logged in": ", still logged in at the end",
+            "logged out": f". **The site logged it out at {s.get('at')}.** What needs its login was not tested after that",
+            "not known": f". It could not be told whether it was logged in at the end (last seen so at {s.get('at')})"}.get(s.get("state"), "")
 
 
 def _default_query(**kw):
@@ -1702,14 +1744,15 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
     }
     if state.target_down:
         result["target_down"] = True
+    goal, status = getattr(args, "goal", None), {}
     if accounts := getattr(args, "session", None):
-        result["sessions"] = [{"name": name, "flow_id": flow} for name, flow in accounts]
+        status = fetch_engine_status(report=bool(goal), last_look=not interrupted and not state.target_down)
+        result["sessions"] = status.get("accounts") or [{"name": name, "flow_id": flow} for name, flow in accounts]
     if state.provider:
         result |= {"provider": state.provider.name, "model": args.model,
                    "cost_kind": "estimate" if state.cost is not None else "unknown"}
     elif state.cost is not None and (counts["assistant"] > state.closed_messages or state.session_cost is None):
         result["cost_incomplete"] = True
-    goal = getattr(args, "goal", None)
     if goal:
         result["goal"] = redactor.prose(goal)
         result["goal_pattern"] = getattr(args, "goal_pattern", None)
@@ -1728,7 +1771,7 @@ def _finish(args, out, t0, state, findings, redactor, counts, interrupted, fetch
         result["goal_claim_kind"] = claim.get("kind")
         result["goal_claim_method"] = redactor.prose(claim["method"]) if claim.get("method") else None
         result["goal_claim_flow_ids"] = claim.get("flow_ids")
-        names = fetch_engine_status(report=True).get("refused_names")
+        names = (status or fetch_engine_status(report=True)).get("refused_names")
         result["refused_names"] = names if isinstance(names, list) else None
     _report(os.path.join(out, "report.md"), args.target, result, findings.items, redactor.summary(_attempt_text(state, 1)),
             findings.engine_error,

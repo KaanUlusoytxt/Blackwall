@@ -6,6 +6,7 @@ import json
 import time
 from typing import Any, Optional
 
+from blackwall.agentpolicy.accounts import held
 from blackwall.agentpolicy.base import APPROVAL_TTL, MAX_APPROVALS
 from blackwall.agentpolicy.runs import _approvals, _lock, _running_jobs, _runs, effective_budget, get_run
 
@@ -30,6 +31,8 @@ def status(key: str) -> dict:
         if run.jobs:                    # (what runs now: ``_running_jobs`` has just dropped the others)
             out["running_jobs"] = [{"kind": k, "id": j} for k, j in run.jobs]
         out["approvals"] = [_public(a) for a in _approvals.values() if a["key"] == key]
+    if accounts := held(key):
+        out["accounts"] = [a.state() for a in accounts]
     return out
 
 

@@ -178,7 +178,7 @@ def run_race(
     if any(e["session_from_flow_id"] is not None for e in entries):
         out["session_headers_from_flow"] = sorted(borrowed_names)
         out["cookies_skipped_bot_check"] = sorted(bot_skipped)
-    return targetwatch.saw(out, entries[0]["url"], [not targetwatch.unanswered(r["status"], r.get("error")) for r in out["results"]])
+    return targetwatch.saw(engine._with_account_state(out, data), entries[0]["url"], [not targetwatch.unanswered(r["status"], r.get("error")) for r in out["results"]])
 
 
 def _race_result(data: dict, http_version: str, asked: int, max_body_chars: int, keep_headers: Optional[set[str]],

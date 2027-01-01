@@ -303,7 +303,7 @@ def send_request(
     for k in ("foreign_host", "virtual_host", "host_note"):     # the names the request addressed (engine: hostguard)
         if f.get(k):
             extra[k] = f[k]
-    return targetwatch.saw({
+    return targetwatch.saw(engine._with_account_state({
         "flow_id": f.get("id"),
         "redirects": shown_redirects,
         **extra,
@@ -316,7 +316,7 @@ def send_request(
         "body": _clip(body_text, max_body_chars) if body_text is not None
                 else (_binary_label(body_obj, "") if body_obj.get("size") else ""),
         **({"body_decoding": body_dec} if body_dec and body_text is not None else {}),
-    }, url, [not targetwatch.unanswered(f.get("status_code"), f.get("error"))])
+    }, f), url, [not targetwatch.unanswered(f.get("status_code"), f.get("error"))])
 
 
 def _response_header_filter(spec) -> Optional[set[str]]:

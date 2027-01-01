@@ -151,7 +151,7 @@ def _authz_compact(job: dict, enforced_snippets: bool = False) -> dict:
         note = (f"{job.get('rows_not_examined')} older History rows of this host were not examined (row window): "
                 "the selection is a floor; narrow path_prefix or pass flow_ids")
         out["truncated_note"] = f"{out['truncated_note']}; {note}" if out.get("truncated_note") else note
-    return out
+    return engine._with_account_state(({"error": job["error"]} if job.get("error") else {}) | out, job)
 
 
 @mcp.tool()

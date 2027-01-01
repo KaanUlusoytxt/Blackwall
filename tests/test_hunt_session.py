@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from urllib.parse import unquote
 
 import pytest
-from fastapi.testclient import TestClient
 
 from blackwall import agentpolicy, browser, cage, config, db, hunt, hunt_login, mcp_server, security, session
 from blackwall.agentpolicy import accounts
@@ -30,10 +29,10 @@ TEXT = " ".join(f"line {i} of the page that everybody who is logged in gets" for
 class Site:
     """Users by session cookie. ``strict``: a renewed session ends the old one. Each page holds a new token and counter."""
 
-    def __init__(self):
+    def __init__(self, ip="127.0.0.1"):
         self.who, self.strict, self.n = {ALICE: "alice", BOB: "bob", OTHER: "owner"}, False, itertools.count(1000)
-        self.srv, self.pages = Srv("127.0.0.1", self._answer), {}
-        self.origin = f"http://127.0.0.1:{self.srv.port}"
+        self.srv, self.pages = Srv(ip, self._answer), {}
+        self.origin = f"http://{ip}:{self.srv.port}"
 
     def sid(self, req: bytes) -> str:
         m = re.search(r"(?im)^cookie:.*?\bsid=([^;\r\n]*)", req.decode("latin-1"))
@@ -705,15 +704,13 @@ def _call(fn, *a, **kw):
         return str(exc)
 
 
-def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_env, monkeypatch, tmp_path, capsys):  # noqa: F811
-    """The whole way: the command, the token body, the agent's run with real tool calls, and every file it leaves."""
-    pytest.importorskip("claude_agent_sdk")
+@pytest.fixture
+def hunt_here(lab, hunt_env, monkeypatch, tmp_path, capsys):  # noqa: F811
+    """``blackwall hunt`` from the command to run.json, without a cage: ``agent(argv)`` is the process in it and uses the real
+    engine. Returns (exit code, run directory, what the command said)."""
     from blackwall import hunt_agent as ha
-    from test_hunt_agent import _tool_exchange, stream
-    a, b = lab.user("/account", ALICE, headers=[["X-CSRF-Token", CSRF]]), lab.user(sid=BOB)
     monkeypatch.setattr(cage, "engine_scope", lambda *x: {"scope_enabled": True, "allowed_hosts": ["127.0.0.1"]})
-    monkeypatch.setattr(ha, "fetch_engine_findings", lambda env=None: [])
-    prompts = []
+    monkeypatch.setenv("BLACKWALL_TOKEN_FILE", os.devnull)
 
     def engine_call(engine, method, path, token, body=None, timeout=8):
         r = lab.human.request(method, path, json=body)
@@ -721,13 +718,35 @@ def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_env, monkeypat
             raise cage.urllib.error.HTTPError(path, r.status_code, "x", {}, __import__("io").BytesIO(r.content))
         return r.json()
 
-    def launch(args, final_status=None, signalled=None):
-        plan = {"share_token": False, "engine_host": "127.0.0.1", "engine_port": 1, "token_sessions": args.session_spec}
-        (tmp_path / "sock").mkdir(exist_ok=True)
-        path = cage.stage_agent_token(plan, str(tmp_path / "sock"))
-        c = TestClient(lab.human.app, base_url="http://127.0.0.1:8000")
-        c.headers["X-Blackwall-Token"] = open(path).read()
-        monkeypatch.setattr(mcp_engine, "_client", lambda: _ClientOf(c))
+    def go(agent, *words):
+        def launch(args, final_status=None, signalled=None):
+            plan = {"share_token": False, "engine_host": "127.0.0.1", "engine_port": 1, "token_sessions": args.session_spec}
+            (tmp_path / "sock").mkdir(exist_ok=True)
+            path = cage.stage_agent_token(plan, str(tmp_path / "sock"))
+            c = lab.agent                   # (its event loop goes on between two requests, as a job needs it)
+            c.headers["X-Blackwall-Token"] = open(path).read()
+            monkeypatch.setattr(mcp_engine, "_client", lambda: _ClientOf(c))
+            monkeypatch.setattr(ha, "_engine_client", lambda env=None: ("", _ClientOf(c)))
+            monkeypatch.setattr(ha, "fetch_engine_findings", lambda env=None: c.get("/api/agent/findings").json()["findings"])
+            rc = agent(args.cmd[3:])
+            final_status.update(engine_call("", "GET", f"/api/agent/status?run={plan['minted_token_id']}&report=true", ""))
+            return rc
+        monkeypatch.setattr(cage, "_engine_call", engine_call)
+        monkeypatch.setattr(cage, "launch", launch)
+        rc = hunt.main([lab.site.origin + "/", "--out", str(tmp_path / "run"), *words])
+        return rc, tmp_path / "run", capsys.readouterr().err
+    return go
+
+
+def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_here):
+    """The whole way: the command, the token body, the agent's run with real tool calls, and every file it leaves."""
+    pytest.importorskip("claude_agent_sdk")
+    from blackwall import hunt_agent as ha
+    from test_hunt_agent import _tool_exchange, stream
+    a, b = lab.user("/account", ALICE, headers=[["X-CSRF-Token", CSRF]]), lab.user(sid=BOB)
+    prompts = []
+
+    def agent(argv):
         text = "\n".join([_call(_send, lab, "/echo", a), _call(_send, lab, "/renew", b), _call(mcp_server.get_flow, a),
                           _call(mcp_server.send_request, "http://127.0.0.1:1/", session_from_flow_id=a), _call(_send, lab, "/account", lab.user())])
 
@@ -735,19 +754,15 @@ def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_env, monkeypat
             prompts.append((await anext(prompt))["message"]["content"])
             async for m in stream(*_tool_exchange(text, False))(prompt=prompt, options=options):
                 yield m
-        ha.run(ha.parse_args(args.cmd[3:]), query_fn=q)
+        ha.run(ha.parse_args(argv), query_fn=q)
         return 0
-    monkeypatch.setattr(cage, "_engine_call", engine_call)
-    monkeypatch.setattr(cage, "launch", launch)
-    monkeypatch.setenv("BLACKWALL_TOKEN_FILE", os.devnull)
-    out = tmp_path / "run"
-    hunt.main([lab.site.origin + "/", "--out", str(out), "--session", f"A={a}", f"--session=B={b}"])
-    err = capsys.readouterr().err
+    _rc, out, err = hunt_here(agent, "--session", f"A={a}", f"--session=B={b}")
     assert "use test accounts only" in err and "go to the model" in err
     assert f"account A: session_from_flow_id={a}\naccount B: session_from_flow_id={b}" in prompts[0]
-    want = [{"name": "A", "flow_id": a}, {"name": "B", "flow_id": b}]
-    assert json.loads((out / "run.json").read_text())["sessions"] == json.loads((out / "work" / "result.json").read_text())["sessions"] == want
-    assert f"Account A: the session of request {a}" in (out / "work" / "report.md").read_text()
+    for file in (out / "run.json", out / "work" / "result.json"):
+        got = json.loads(file.read_text())["sessions"]
+        assert [(s["name"], s["flow_id"], s["state"]) for s in got] == [("A", a, "logged in"), ("B", b, "logged in")] and all(s["at"] for s in got)
+    assert f"Account A: the session of request {a}, still logged in at the end" in (out / "work" / "report.md").read_text()
     files = [f for f in out.rglob("*") if f.is_file()]
     assert {"run.json", "result.json", "report.md", "transcript.jsonl"} <= {f.name for f in files}
     said = (out / "work" / "transcript.jsonl").read_text()

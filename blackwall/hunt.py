@@ -487,6 +487,8 @@ def finish(run: dict, run_dir: Path, rc: int, status: dict, interrupted: bool = 
     else:
         for key in ("attempts", "attempt_log", "no_new_attempt"):
             run.pop(key, None)
+    if run.get("sessions") and isinstance(status, dict) and status.get("accounts"):
+        run["sessions"] = status["accounts"]        # [{name, flow_id, state, at}]: the engine's word, not the agent's
     if isinstance(status, dict) and status.get("model_gate"):
         run["model_gate"] = status["model_gate"]
         other = {m: n for m, n in (status["model_gate"].get("models") or {}).items() if m != gate_model(run["model"])}
@@ -707,6 +709,10 @@ def _summary(run: dict, run_dir: Path) -> None:
               + ": you can allow a name there, if you may test it (see report.md)", file=sys.stderr)
     if run.get("error"):
         print(f"blackwall hunt: {run['error']}", file=sys.stderr)
+    for s in run.get("sessions") or ():
+        if s.get("state") == "logged out":
+            print(f"blackwall hunt: account {s['name']} was logged out at {s['at']}: what needs its login was not tested after that. "
+                  "Log in again and choose a new request for the next run", file=sys.stderr)
     if run.get("target_down"):
         print("blackwall hunt: the target gave no answer at the end of the run: check that it is up", file=sys.stderr)
     print(f"blackwall hunt: run directory {run_dir}", file=sys.stderr)

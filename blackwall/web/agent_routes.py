@@ -32,14 +32,17 @@ def _headers(request: Request) -> dict:
 
 
 @router.get("/api/agent/status")
-def api_agent_status(request: Request, run: Optional[str] = None, report: bool = False):
+def api_agent_status(request: Request, run: Optional[str] = None, report: bool = False, last_look: bool = False):
     """Budget usage (used/limit), approvals and policy. An agent sees ONLY its own token's run (``run`` is
     ignored); a human may pass ``run=<run id from /api/agent/runs>``. ``report=true`` adds what a
     hunt's report needs: ``refused_names`` (what the scope refused to this run, from the audit log) and ``goal`` (the
-    operator's goal and what the engine decided)."""
+    operator's goal and what the engine decided). ``last_look=true``, for the hunt's own token: the site is asked first
+    whether the accounts of the hunt are still logged in."""
     headers = _headers(request)
     if security.principal(headers, dict(request.cookies)) == "agent":
         key = security.agent_identity(headers)[0]
+        if last_look:
+            hunt_login.last_look()
     else:
         key = run or security.MAIN_AGENT_KEY
     return agentpolicy.status(key) | {"policy": agentpolicy.policy()} \
@@ -325,6 +328,8 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         # (check_flows gave no rows): nothing is said about the proof
         not_mine = bool(ids) and not rows or owner is not None and any(r["owner"] != owner for r in rows.values())
         return _candidate(str(exc)) | (NOT_RUN if not_mine or not in_scope(f["host"]) else {})
+    if agent and (why := agentpolicy.accounts.closed_for(rows.values())):
+        return _candidate(f"not replayed: {why}") | NOT_RUN
     slot_key = agentpolicy.owner_key(key, label) if agent else key
     what = f"finding #{f['id']} ({p['kind']} proof)"
     try:

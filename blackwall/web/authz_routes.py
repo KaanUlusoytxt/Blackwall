@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 from typing import Optional
 from urllib.parse import urlsplit
 
@@ -291,12 +292,25 @@ async def api_authz(body: AuthzIn):
         finally:
             hostguard.reset(tok)
 
+    def stopped(why: str, odd: list[tuple[float, dict]]) -> None:
+        """An account of a hunt is logged out (``agentpolicy.accounts``): what was refused since it was last seen logged in says
+        nothing about anybody's rights."""
+        job["state"], job["error"] = "error", f"stopped: {why}"
+        seen = min(a.seen for a in used if a.down)
+        for row in [r for at, r in odd if at > seen]:
+            kept = {k: row.get(k) for k in ("method", "url", "flow_id")}
+            row.clear()
+            row.update(kept, orig_status=None, orig_len=None, low=None, unauth=None, swap=None,
+                       error="not judged: the account was logged out by then")
+    used = agentpolicy.accounts.used([*((b.url, b.headers) for _f, b in bases), *((bases[0][1].url, h) for h in (low, priv) if bases)])
+
     async def run():
-        failed = 0
+        failed, odd = 0, []
         async with _tool_client() as client:
             for fid, base in bases:
                 if job["state"] != "running":
                     break
+                began = time.time()
                 try:
                     row = await test_one(client, fid, base)
                 except Exception as exc:  # noqa: BLE001 - one odd answer must not cost the requests after it
@@ -308,6 +322,10 @@ async def api_authz(body: AuthzIn):
                 row["flow_id"] = fid
                 job["rows"].append(row)
                 job["done"] += 1
+                if any(a.odd_at >= began for a in used):
+                    odd.append((began, row))
+                if why := await agentpolicy.accounts.fallen(used):
+                    stopped(why, odd)
     asyncio.create_task(_run_tool(job, run()))
     return {"job_id": job["id"], "requests": len(bases), "selected": len(selected),
             "not_tested": len(selected_run) - len(bases), **cut,
