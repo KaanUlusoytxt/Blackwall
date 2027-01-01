@@ -48,7 +48,7 @@ def api_sitemap(host: Optional[str] = None):
             if key not in readable:
                 readable[key] = bool(f and f.get("host")) and _agent_may_read_flow(f)
             return readable[key]
-        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, flow_ok=flow_ok)
+        out = target.sitemap(conn, host if host and _agent_may_read(host) else None, flow_ok=flow_ok, view=agentpolicy.accounts.view(conn))
     finally:
         conn.close()
     return _agent_sitemap(out, host)
@@ -63,8 +63,6 @@ def _agent_sitemap(out: dict, host: Optional[str]) -> dict:
         out["nodes"] = [n for n in nodes or [] if not _oast_is_hidden(hidden, n.get("path"), *n.get("params", []))]
         for n in out["nodes"]:                  # a site map path may keep ";password=" or "#password="
             n["path"] = agentpolicy.mask_url(n.get("path"))
-    if (view := agentpolicy.accounts.view()) is not None:
-        out = view.all_of(out)
     return out
 
 

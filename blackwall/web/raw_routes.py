@@ -670,12 +670,12 @@ def _race_target(reqdata: "RaceRequest") -> tuple[str, str, int]:
 
 def _race_sessions(reqdata: "RaceRequest", use: bool = True) -> tuple["RaceRequest", dict]:
     """``accounts.with_session`` for the requests of a race that name one."""
-    if all(i.session_from_flow_id is None for i in reqdata.requests or ()):
+    if not reqdata.requests or all(i.session_from_flow_id is None for i in reqdata.requests) and not agentpolicy.accounts.mine():
         return reqdata, {}
     scheme, host, port = _race_target(reqdata)
     got = [agentpolicy.accounts.with_session(i, _race_url(scheme, host, port, i.path), use) for i in reqdata.requests]
     return (reqdata.model_copy(update={"requests": [i for i, _ in got]}),
-            {k: sorted({n for _, says in got for n in says.get(k, ())}) for k in ("session_headers_from_flow", "cookies_skipped_bot_check")})
+            {k: sorted({n for _, says in got for n in says.get(k, ())}) for _, says in got for k in says})
 
 
 RACE_KEEP = 1024 * 1024         # bytes of one answer an agent's race reads for History (which keeps MAX_STORED_BODY of its body)

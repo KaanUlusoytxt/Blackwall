@@ -388,7 +388,7 @@ def _answer(r) -> tuple[list, str]:
     if too_large:
         raise ProofError("the answer is too large to be read")
     headers = accounts.hidden(accounts.mine(), [[str(k), str(v)] for k, v in headers])
-    return [(k, v) for k, v in headers], accounts.shown((body or b"").decode("utf-8", "replace"))
+    return [(k, v) for k, v in headers], accounts.shown((body or b"").decode("utf-8", "replace"), r)
 
 
 def _match(answer, headers: list, text: str, pattern: Optional[str]) -> Optional[str]:

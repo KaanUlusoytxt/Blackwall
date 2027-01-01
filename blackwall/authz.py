@@ -317,7 +317,7 @@ def missing_content(orig: str, rep: str, url: str = "") -> bool:
 def as_read(r: active.Resp) -> str:
     """The answer as the agent gets it: what its pattern is matched against, or the pattern would tell what is hidden."""
     from blackwall.agentpolicy import accounts
-    return accounts.shown(r.text, "both" if r.status == 206 else "") if r.shown is None else r.shown
+    return accounts.shown(r.text, r)
 
 
 def verdict(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern], url: str = "") -> str:
@@ -584,7 +584,7 @@ def apply_replacements(base: active.Base, repl: list[tuple[str, str]], agent: bo
     sp = urlsplit(base.url)
     if agent:                   # (that a text was found there would tell a part of a value that is hidden from a hunt)
         from blackwall.agentpolicy import accounts
-        there = accounts.shown("\n".join([sp.path, sp.query, (base.body or b"").decode("utf-8", "surrogateescape")]))
+        there = accounts.shown("\n".join([sp.path, sp.query, (base.body or b"").decode("utf-8", "surrogateescape")]), None)
         repl = [x for x in repl if x[0] in there]
     path, query = _swap(sp.path, repl), _swap(sp.query, repl)
     body = _swap(base.body or b"", [(a.encode(), b.encode()) for a, b in repl])
@@ -595,9 +595,10 @@ def apply_replacements(base: active.Base, repl: list[tuple[str, str]], agent: bo
     return active.Base(base.method, urlunsplit((sp.scheme, sp.netloc, path, query, sp.fragment)), headers, body), changed
 
 
-def snippet(text: str, n: int = SNIPPET_LEN) -> str:
+def snippet(text: str, of: Optional[active.Resp], n: int = SNIPPET_LEN) -> str:
+    """The start of ``text``, which is from the body of ``of`` (None: from no body)."""
     from blackwall.agentpolicy import accounts
-    t = " ".join(accounts.shown(text or "").split())        # (before it is cut: half a value would not be recognised)
+    t = " ".join(accounts.shown(text or "", of).split())        # (before it is cut: half a value would not be recognised)
     return t[:n] + ("…" if len(t) > n else "")
 
 
@@ -876,9 +877,9 @@ def member_access(sent: active.Base, declared: dict, swapped_to=()) -> Optional[
 
 def member_why(found: tuple[str, list[str]], role: str) -> str:
     ident, inside = found
-    return (f"the low-privileged account was declared a member of {snippet(ident, 60)}" + (f" ({role})" if role else "")
+    return (f"the low-privileged account was declared a member of {snippet(ident, None, 60)}" + (f" ({role})" if role else "")
             + ": it may be entitled to read this; compare it with what that role is allowed to see"
-            + (f" (also names {', '.join(snippet(x, 40) for x in inside[:3])})" if inside else ""))
+            + (f" (also names {', '.join(snippet(x, None, 40) for x in inside[:3])})" if inside else ""))
 
 
 def _cookie_pairs(headers) -> dict[str, str]:
@@ -1319,7 +1320,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
                 # pieces with one word swapped in place (the user name in the nav)
                 return "unknown", "same status, nearly the same content, but part of the original is missing"
         if v == "enforced" and redirected_away(orig, rep, url):
-            return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), 80)})"
+            return v, f"redirected elsewhere ({rep.status} to {snippet(rep.header('location'), None, 80)})"
         if v == "unknown" and rep.status != orig.status and rep.status >= 400:
             return v, f"status {orig.status} -> {rep.status}: {unclear_status(rep.status)}, check manually"
         if v == "unknown" and rep.status != orig.status:
@@ -1327,8 +1328,8 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         if v == "unknown" and rep.status == orig.status and partial_answer(rep.text):
             return v, PARTIAL_WHY
         if v == "unknown" and _other_location(orig, rep, url):
-            return v, (f"both redirect ({rep.status}), but to different places: {snippet(orig.header('location'), 80) or '-'} "
-                       f"/ {snippet(rep.header('location'), 80) or '-'}, check manually")
+            return v, (f"both redirect ({rep.status}), but to different places: {snippet(orig.header('location'), None, 80) or '-'} "
+                       f"/ {snippet(rep.header('location'), None, 80) or '-'}, check manually")
         return v, {"enforced": "denied or content changed", "bypassed": "same status and content as the original",
                    "unknown": "same status, different content"}[v]
     login = rep.status in (301, 302, 303, 307, 308) and LOGIN_HINT.search(rep.header("location"))
@@ -1366,7 +1367,7 @@ def judge(orig: active.Resp, rep: active.Resp, enforce_rx: Optional[re.Pattern],
         if error_shaped(rep.text) and not error_shaped(orig.text):
             return "unknown", "2xx with an error/empty-shaped body: the object was probably not returned"
         if small:
-            return "bypassed", f"{SMALL_DIFF_WHY}: {snippet(diff, 80)}"
+            return "bypassed", f"{SMALL_DIFF_WHY}: {snippet(diff, rep, 80)}"
         return "bypassed", "2xx with different content: another object's data returned"
     return "unknown", f"status {rep.status}, check manually"
 
@@ -1487,7 +1488,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
                           "re-sent (resend_original=true to allow it)")
         row["skip_code"] = "no_response"
         return row
-    row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(as_read(orig), 120))
+    row.update(orig_status=orig.status, orig_len=len(orig.text), orig_snippet=snippet(orig.text, orig, 120))
     if orig.error:
         row["error"] = orig.error
         return row
@@ -1541,7 +1542,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
             row["orig_resent_twice"] = True
         if orig2.error or orig2.status != orig.status or not (other := other_values(orig.text, orig2.text, r.text)):
             return v, why
-        item, viewer = snippet(other[0], 80), other[1]
+        item, viewer = snippet(other[0], r, 80), other[1]
         if viewer:
             return v, f"{OTHER_VALUES_WHY}: {item}"
         return "unknown", f"same page, but the low user got other values (probably their own record): {item}"
@@ -1592,7 +1593,7 @@ async def test_request(job: dict, base: active.Base, send: Callable[..., Awaitab
         if swapped and not low and v == "enforced" and not_fresh:
             v, why = "unknown", (f"{why}; but the fresh privileged session has no value for {', '.join(not_fresh)}: the denial "
                                  "may only mean that (take priv_from_flow_id from a request that carries it)")
-        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(as_read(r)), **member,
+        return v, {"status": r.status, "len": len(r.text), "verdict": v, "reason": why, "snippet": snippet(r.text, r), **member,
                    **({"replaced": changed} if swapped else {}), **wrote(r)}
 
     def wrote(r) -> dict:

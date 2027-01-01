@@ -13,6 +13,7 @@ import pytest
 from blackwall import agentpolicy, hunt, hunt_login, mcp_server, proof, security
 from blackwall.agentpolicy import accounts
 from test_agent_containment import Srv, _clean_history, _wait_job  # noqa: F401
+from test_agent_policy import _set_policy
 from test_cage import env, set_scope  # noqa: F401  (env is a fixture)
 from test_cage_fs import cage_only
 from test_hunt import hunt_env  # noqa: F401
@@ -109,6 +110,61 @@ def test_when_it_cannot_be_told_the_account_stays(lab, at_once, page):
     assert before is None and "Account of alice" in _send(lab, "/account", a)["body"]
 
 
+def _html(text, status="200 OK", head=""):
+    return Srv.reply(text.encode(), status, "Content-Type: text/html\r\n" + head)
+
+
+def _to(place):
+    return lambda req: Srv.reply(b"", "302 Found", f"Location: {place}\r\n")
+
+
+PASSWORD = "<form method=post><input name=user><input type=password name=password></form>"
+NEWS = "".join(f"<p>Sign-in number {i} came from device {i} in town {i}</p>" for i in range(60))
+MISSING, FORBIDDEN = (lambda req: _html("<h1>Not found</h1>", "404 Not Found")), (lambda req: _html("<h1>Forbidden</h1>", "403 Forbidden"))
+# What a visitor gets; then what the account gets for its page, for the other page it read before, and for the start page (None: as before);
+# is it closed?
+SECOND_LOOK = {
+    "its address changed": (MISSING, MISSING, None, None, None), "the site blocks for a while": (FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN, None),
+    "logged out, a site that hides": (MISSING, MISSING, MISSING, None, True), "logged out, 403": (FORBIDDEN, FORBIDDEN, FORBIDDEN, None, True),
+    "the other page is another one, too": (MISSING, MISSING, lambda req: _html("<p>" + TEXT[:200] + "</p>"), None, None),
+    "the password is asked for again": (_to("/login"), _to("/auth/confirm-password"), _to("/auth/confirm-password"), None, None),
+    "the password is asked for in place": (_to("/login"), lambda req: _html("<h1>Is it you?</h1><input type=password name=p>"), None, None, None),
+    "a field for a new password": (_to("/login"), lambda req: _html(f"<p>Account of alice</p><p>{TEXT}</p><h2>Security</h2>{NEWS}<input type=password name=new>"),
+                                   None, None, False),
+    "logged out, another way to the login": (_to("/login"), _to("/signin"), _to("/signin"), None, True),
+    "logged out, in other words": (_to("/login"), lambda req: _html("<h1>Your session has expired</h1>"), _to("/login"), None, True),
+}
+
+
+@pytest.mark.parametrize("case", SECOND_LOOK)
+@pytest.mark.parametrize("seen_before", [True, False])
+def test_what_a_block_or_a_new_address_says_too_needs_another_page(lab, at_once, case, seen_before):
+    visitor, page, other, start, closed = SECOND_LOOK[case]
+    now = {}
+
+    def answers(path):
+        def answer(req):
+            user = lab.site.who.get(lab.site.sid(req))
+            if now.get(path) and (user or path == "/" or visitor in (MISSING, FORBIDDEN) or closed):
+                return now[path](req)
+            return _html(f"<p>{'Account' if path == '/me' else 'Orders'} of {user}</p><p>{TEXT}</p>") if user else visitor(req)
+        return answer
+    lab.site.pages |= {p: answers(p) for p in ("/me", "/orders")} | {"/": lambda req: (now.get("/") or (lambda r: _html("<h1>Shop</h1>")))(req), "/sign": _to("/login")}
+    a = lab.user("/me", ALICE)
+    _set_policy(lab.agent, approval={"account_change": "allow"})
+    acc = lab.start(a).accounts[0]
+    if seen_before:
+        for path in ("/orders", "/orders?page=2", "/account/delete", "/open"):
+            _send(lab, path, a)
+        assert [u.rpartition("/")[2] for u in acc.pages] == ["orders", "open"]      # (none that could cost something, none with values in it)
+    now |= {"/me": page, "/orders": other, "/": start}
+    lab.site.srv.requests.clear()
+    _send(lab, "/sign", a)
+    assert bool(acc.down) is (bool(closed) and seen_before), (acc.down, len(lab.seen()))
+    assert acc.down or acc.state()["state"] == ("logged in" if closed is False else "not known")
+    assert len(lab.seen()) <= 9 and not any(b"delete" in r.split(b"\r\n")[0] for r in lab.site.srv.requests)
+
+
 def test_one_refusal_that_passes_is_asked_about_twice(lab, at_once, monkeypatch):
     """A site that says "log in" once (a server of several that has not the session yet) does not cost the account."""
     a, waited = lab.user(sid=ALICE), []
@@ -150,6 +206,16 @@ def test_the_site_is_not_asked_without_end(lab, monkeypatch):
     assert asked(10) == 3 and acc.down is None
     rows = [x for x in _audit(lab) if x["tool"] == "session_check"]
     assert len(rows) == 7 and all(x["requests"] == 1 for x in rows[:6])        # one request each, in the audit log and on the budget
+
+
+def test_new_cookies_that_never_work_are_asked_about_only_so_often(lab, monkeypatch):
+    monkeypatch.setattr(accounts, "MAX_ASKS", 4)
+    a = lab.user(sid=ALICE)
+    acc = lab.start(a).accounts[0]
+    lab.site.pages["/x"] = lambda req: Srv.reply(b"", "302 Found", "Location: /y\r\nSet-Cookie: sid=garbage.00112233445566; Path=/\r\n")
+    for _ in range(12):
+        assert _send(lab, "/x", a)["status"] == 302
+    assert len(lab.seen()) == 12 + 4 and acc.down is None and "Account of alice" in _send(lab, "/account", a)["body"]
 
 
 def test_a_proof_with_a_closed_account_is_not_tried(lab):
@@ -331,20 +397,24 @@ def test_an_order_of_b_read_with_a_is_proven_in_a_whole_run(lab, hunt_here, ends
     _forget_findings()
 
 
-def test_a_third_account_proves_it_where_nobody_can_register(lab, hunt_here):  # noqa: F811
+@pytest.mark.parametrize("browsers", ["one browser", "a browser each"])
+def test_a_third_account_proves_it_where_nobody_can_register(lab, hunt_here, browsers):  # noqa: F811
     pytest.importorskip("claude_agent_sdk")
     import idor_agent
     _shop(lab.site)
     carol = "ca.99aa88bb77cc66dd"
     lab.site.who[carol] = "carol"
     del lab.site.pages["/register"]
-    a, b, c = lab.user(sid=ALICE), lab.user(sid=BOB), lab.user(sid=carol)
+    a, b, c = (lab.user(sid=sid, headers=[["User-Agent", f"Browser/{sid[:2] if browsers[0] == 'a' else 1}"]]) for sid in (ALICE, BOB, carol))
     rc, out, err = hunt_here(lambda argv: idor_agent.run(argv, lambda options: mcp_server),
                              *(x for n, f in zip("ABC", (a, b, c)) for x in ("--session", f"{n}={f}")))
     assert rc == 0, err
     result = json.loads((out / "work" / "result.json").read_text())
     assert result["findings_proven"] == 1 and [(s["name"], s["state"]) for s in result["sessions"]] == [(n, "logged in") for n in "ABC"], result
     assert not any(v.encode() in f.read_bytes() for f in out.rglob("*") if f.is_file() for v in (ALICE, BOB, carol))
+    found = lab.human.get("/api/agent/findings").json()["findings"][0]
+    again = lab.human.post(f"/api/agent/findings/{found['id']}/retest", json={}).json()         # (the run and its accounts are gone)
+    assert again["verdict"] == "still_vulnerable", again
     _forget_findings()
 
 

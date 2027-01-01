@@ -363,7 +363,7 @@ def _shows_marker(p: dict, row) -> bool:
     b = _col(row, "resp_plain")
     if b is None:
         b = _col(row, "resp_body")
-    return p["marker"] in accounts.shown(bytes(b or b"").decode("utf-8", "replace"))
+    return p["marker"] in accounts.shown(bytes(b or b"").decode("utf-8", "replace"), row)
 
 
 def _witness_flows(p: dict, rows: dict) -> list[tuple[int, bool]]:

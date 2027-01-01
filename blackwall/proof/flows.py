@@ -166,7 +166,7 @@ def bind_reason(a_id: int, a, b_id: int, b) -> Optional[str]:
 
 def _scrub(text: str) -> str:
     """For a reason. (A hunt's: what it may not read is taken out first, half a value would not be recognised.)"""
-    return "".join(c if c.isprintable() else "?" for c in accounts.shown(text))[:120]
+    return "".join(c if c.isprintable() else "?" for c in accounts.shown(text, None))[:120]
 
 
 def _params_of(row) -> dict[str, tuple]:
@@ -345,7 +345,7 @@ def describe_diff(proof: dict, rows: dict) -> str:
     """Short text of how the control differs from the exploit request (for proof_result / the report)."""
     if not proof.get("control_flow_id"):
         return "no control: the exploit request carries no session (the owner's view without its session is the check)"
-    a, b = rows[proof["flow_id"]], rows[proof["control_flow_id"]]
+    a, b = (accounts.undressed(rows[proof[k]], True) for k in ("flow_id", "control_flow_id"))
     ch, _ = one_param_variant(a, b)
     if ch:
         return _scrub(f"parameter {ch[0]}: {ch[1]!r} -> {ch[2]!r}")
@@ -393,7 +393,7 @@ def _plain_value(row, pname: str) -> str:
 def _shown(pname: str, value: str, orig: Optional[str]) -> str:
     """``value`` for a reason / approval text. A cookie's original value may be a session token: for ``cookie:``
     parameters the start ``value`` shares with the original is shown as '…' (the condition added to it stays)."""
-    value, orig = accounts.shown(value), orig and accounts.shown(orig)
+    value, orig = accounts.shown(value, None), orig and accounts.shown(orig, None)
     if pname.startswith("cookie:") and orig:
         n = len(os.path.commonprefix([value, orig]))
         if n:

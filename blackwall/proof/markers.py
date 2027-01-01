@@ -55,9 +55,10 @@ def _request_variants(r) -> list[str]:
     return [x.lower() for x in out]
 
 
-def marker_in_request(r, marker: str) -> bool:
-    """(A hunt: in the request without what the engine added for an account, or a refusal would tell that letter by letter.)"""
-    r, m = accounts.seen_row(r), marker.lower()
+def marker_in_request(r, marker: str, whole: bool = False) -> bool:
+    """(A hunt: in the request without what the engine added for an account, or a refusal would tell that letter by letter. ``whole``:
+    with it; only for text that is known to be on the page and was not sent by the run.)"""
+    r, m = r if whole else accounts.seen_row(r), marker.lower()
     if any(m in v for v in _request_variants(r)):
         return True
     raw = " ".join([str(r["url"]), str(r["req_headers"] or ""), (r["req_body"] or b"").decode("utf-8", "replace")])

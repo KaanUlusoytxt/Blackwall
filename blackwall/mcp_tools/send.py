@@ -136,7 +136,7 @@ def send_request(
             (Cookie, Authorization and CSRF/XSRF headers, the same rule as run_authz's
             low_from_flow_id), e.g. a Bearer token that lives only in page memory. A header
             you give in `headers` wins over the flow's; in a hunt (blackwall hunt) a Cookie you give wins name by
-            name, and the session's other cookies are sent with it. The flow must be on the SAME origin
+            name, and the session's other cookies and its User-Agent are sent with it. The flow must be on the SAME origin
             (scheme + host + port) as `url`, else the call is refused. With follow_redirects
             the borrowed headers are sent only on hops to that origin (a hop elsewhere goes
             without them; its URL is listed in session_headers_dropped_on_redirect). The result lists the

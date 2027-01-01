@@ -142,7 +142,7 @@ MAX_FLOW_IDS = 500           # the first flow_ids of a call that are read
 
 
 def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
-                mask_url=None) -> list[tuple[int, active.Base]]:
+                mask_url=None, view=None) -> list[tuple[int, active.Base]]:
     """Distinct, non-static, non-tool requests to scan, newest first.
 
     Host mode filters tool traffic in SQL and reads in chunks, so a long Intruder run or many static
@@ -152,14 +152,18 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
     same endpoint and parameter names (``active.request_key``): info["merged_duplicates"] (an agent is told of
     in-scope hosts only, not that a flow on another host exists); in host mode those of them that have other values than the requests seen before.
     ``rank`` (request headers -> number, the authorization tester's): in host mode the request with the highest one
-    stands for its endpoint, the newest among equals. ``mask_url`` (agent callers; the path, the request's owner):
-    path_prefix is compared with the path as the agent reads it, so that it cannot be used to guess a masked password."""
+    stands for its endpoint, the newest among equals. ``mask_url`` (agent callers): path_prefix is compared with the path as
+    the agent reads it, so that it cannot be used to guess a masked password. ``view``: a hunt's (``agentpolicy.accounts.View``);
+    requests that it may not read are left out: info["closed"]."""
     out: list = []
     seen: dict[str, list] = {}      # key -> [index in out, rank, digests of the requests seen (host mode)]
     ranked = rank is not None and not body.flow_ids
 
     def take(r) -> bool:          # False once max_requests is reached
         if r["source"] in _SCAN_SKIP_SOURCES or db._ext(r["path"]) in db.STATIC_EXT:
+            return True
+        if view is not None and not view.open(r["id"]):
+            info.setdefault("closed", []).append(view.row({k: r[k] for k in ("id", "method", "url")}))
             return True
         headers = json.loads(r["req_headers"]) if r["req_headers"] else []
         headers, sent = db.resend_decoded(r["source"], headers, r["req_body"])
@@ -192,9 +196,9 @@ def _scan_bases(conn, body: ScanIn, info: Optional[dict] = None, rank=None,
         args: list[Any] = [body.host, *_SCAN_SKIP_SOURCES]
         if body.path_prefix and body.path_prefix != "/":
             if mask_url is not None:
-                conn.create_function("bw_mask_url", 2, mask_url, deterministic=True)
-            cond, more = db.path_filter("path" if mask_url is None else "bw_mask_url(path, owner)", body.path_prefix,
-                                        body.path_segment)
+                conn.create_function("bw_mask_url", 2, (lambda p, i: mask_url(p)) if view is None else lambda p, i: view.address(mask_url(p), i),
+                                     deterministic=True)
+            cond, more = db.path_filter("path" if mask_url is None else "bw_mask_url(path, id)", body.path_prefix, body.path_segment)
             where += f" AND {cond}"
             args += more
         examined, last_id, full = 0, None, False

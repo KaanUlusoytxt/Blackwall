@@ -237,7 +237,7 @@ def _text(detail: dict) -> str:
 def _holds(detail: dict, marker: str) -> bool:
     """Is ``marker`` in the response body, as the agent gets it? (The marker is its choice: on the stored text the outcome would
     tell a hunt what is hidden from it.)"""
-    return marker in accounts.shown(_text(detail))
+    return marker in accounts.shown(_text(detail), detail)
 
 
 def _failed(detail: dict) -> Optional[str]:

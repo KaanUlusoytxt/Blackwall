@@ -1090,6 +1090,7 @@ async def send_async(client: httpx.AsyncClient, *, tool: str, method: str, url: 
     # the token and break every later probe of the same scan, so no macros run.
     rules = [] if keep else active_rules(cfg, tool, host)
     notes: list[str] = []
+    headers = agentpolicy.accounts.dressed(url, headers)
     own = _own_rows(client)
     if not rules and not jar_applies(cfg, tool, jar):
         req, sent_raw = httpsend.build_request(client, method=method, url=url, headers=headers, body=body, tool=tool)

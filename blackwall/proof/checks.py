@@ -44,9 +44,10 @@ def _changed_part(base: str, value: str) -> str:
 
 
 def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None,
-                      vuln_class: str = "") -> None:
+                      vuln_class: str = "", again: bool = False) -> None:
     """Kind-specific and binding checks against the stored flows. ``owner``: an agent token's ownership key (its
-    proof flows must be flows that token / run sent with its own request tools), None for a human. Raises ProofError."""
+    proof flows must be flows that token / run sent with its own request tools), None for a human. ``again``: a human looks at a
+    finding that was checked when it was recorded. Raises ProofError."""
     ids = proof_flow_ids(proof)
     prim = primary_flow(proof)
     raw_flow = proof["flow_id"] if proof["kind"] == "smuggling" else None        # the only flow of a proof that may be raw bytes
@@ -81,6 +82,9 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
         return fileread.check(proof, rows, vuln_class)
     if kind == "script_run":
         return scriptrun.check(proof, rows, vuln_class)
+    # A hunt sends each account's session with the User-Agent of its browser: a part of the identity. (``again``: its accounts are
+    # no longer known, and with any other difference in it the finding would not have been recorded.)
+    rows = {i: accounts.undressed(r, again) for i, r in rows.items()}
     if kind in ("timing", "differential"):
         _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
@@ -119,14 +123,21 @@ def _check_smuggling(proof: dict, rows: dict, vuln_class: str) -> None:
     smuggling.build(proof, rows)
 
 
+# A hunt reads every value of an account as one mark, so a comparison of what it reads is not enough
+SESSION_CHANGED = ("they carry different values of an account where you read the same mark (the site renewed its session in between). Send "
+                   "them again, one right after the other, or in one run_race where every answer renews it")
+
+
 def _check_one_param(proof: dict, rows: dict) -> None:
     """timing / differential: every variant is the base request with ONE value changed (query, body or a cookie)."""
-    kind, rows = proof["kind"], {i: accounts.seen_row(r) for i, r in rows.items()}
+    kind, sent, rows = proof["kind"], rows, {i: accounts.seen_row(r) for i, r in rows.items()}
     if kind == "timing":
         base, d = rows[proof["baseline_flow_id"]], proof["min_delay_s"]
         names = set()
         for key, mult, what in (("flow_id", 1, "payload"), ("double_flow_id", 2, "double-delay payload")):
             ch, why = one_param_variant(base, rows[proof[key]], cookies=True)
+            if ch and not one_param_variant(sent[proof["baseline_flow_id"]], sent[proof[key]], cookies=True)[0]:
+                ch, why = None, SESSION_CHANGED
             if not ch:
                 raise ProofError(f"the {what} flow {proof[key]} must be the baseline flow {proof['baseline_flow_id']} "
                                  f"with ONE parameter value changed: {why}")
@@ -147,6 +158,8 @@ def _check_one_param(proof: dict, rows: dict) -> None:
         for grp, label in (("true_flow_ids", "true"), ("false_flow_ids", "false")):
             for i in proof[grp]:
                 ch, why = one_param_variant(orig, rows[i], cookies=True)
+                if ch and not one_param_variant(sent[proof["original_flow_id"]], sent[i], cookies=True)[0]:
+                    ch, why = None, SESSION_CHANGED
                 if not ch:
                     raise ProofError(f"the {label} flow {i} must be the original flow {proof['original_flow_id']} with "
                                      f"ONE parameter value changed: {why}")
@@ -185,6 +198,11 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
             raise ProofError(f"the control flow {cid} must be flow {fid} with ONE parameter value changed: {why}")
         return
     oid = proof.get("owner_flow_id")
+    used = [(i, accounts.account_of(rows[i])) for i in (fid, cid, oid) if i]
+    for n, (i, who) in enumerate(used):
+        if (j := next((j for j, other in used[:n] if who and who == other), None)):
+            raise ProofError(f"flows {j} and {i} were both sent with account {who} of this run: the exploit, the control and the owner must be "
+                             "three different accounts")
     mine = _session_identity(a)
     people = [rows[i] for i in (fid, cid, oid) if i]
     if cid is None and mine:
@@ -254,7 +272,7 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
     stored = _col(o, "resp_plain")
     if stored is None:
         stored = _col(o, "resp_body")
-    if stored is None or marker not in accounts.shown(bytes(stored)[:MAX_BODY].decode("utf-8", "surrogateescape")):
+    if stored is None or marker not in accounts.shown(bytes(stored)[:MAX_BODY].decode("utf-8", "surrogateescape"), o):
         if (why := other_charset(marker, bytes(stored or b"")[:MAX_BODY], _resp_headers(o))):
             raise ProofError(f"the stored answer of the owner flow {oid} {why}, and text of the owner's")
         raise ProofError(f"the stored answer of the owner flow {oid} does not contain the marker: the owner's own view "
@@ -276,6 +294,10 @@ def _check_marker(proof: dict, rows: dict, vuln_class: str = "", owner_key: Opti
                          f"{_SENT_BY if owner_key is not None else 'with an identity of this proof'} (in any cheap "
                          f"encoding): text the tester wrote to the target, with page text around it, cannot show whose "
                          f"data it is. Pick text of the owner's that contains no value you sent")
+    for i in (fid, cid, oid):
+        if i and accounts.mine() and marker_in_request(rows[i], marker, whole=True):
+            raise ProofError(f"proof.marker is also in what the engine added to flow {i} for its account (a name or a number in a cookie): "
+                             "an echo of that proves nothing. Pick other text of the owner's")
     if owner_key is not None and marker_elsewhere(marker, a):      # last, and without a word on which flow or value
         raise ProofError("proof.marker cannot be told from text sent to this host through a listener that stores no owner "
                          "(the agent browser, the proxy). Pick other text of the owner's")
@@ -306,6 +328,8 @@ def _check_state(proof: dict, rows: dict) -> None:
             raise ProofError(f"flow {i} has an opaque body (multipart / XML / text): state_change compares named "
                              f"parameters, and an opaque body is one value that could differ in anything")
     ch, why = state_param_diff(accounts.seen_row(a), accounts.seen_row(c))
+    if ch and not state_param_diff(a, c)[0]:
+        ch, why = None, SESSION_CHANGED
     if not ch:
         raise ProofError(f"the control action flow {cid} must be the exploit action flow {aid} with exactly ONE "
                          f"parameter changed, added or removed: {why}")

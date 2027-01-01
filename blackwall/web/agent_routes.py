@@ -321,7 +321,7 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
         _check_replay_host(rows, ids, f["host"])
-        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
+        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"], again=not agent)
         pl = proof.plan(p, rows)
     except proof.ProofError as exc:
         # the caller may not replay these flows (another run's, or the scope changed), or they are gone from History
@@ -680,7 +680,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
         _check_replay_host(rows, ids, f["host"])
-        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"])
+        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"], again=not agent)
     except proof.ProofError as exc:
         return base | _inconclusive(f"the proof cannot be replayed now: {exc}") | {"recorded": False}
     names: list[str] = []

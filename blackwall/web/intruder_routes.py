@@ -471,13 +471,13 @@ async def _attack(job_id: str) -> None:
                     went = (resp.history or [resp])[0].http_version        # HTTP/2 is negotiated with the target
                     if version and (version in _HTTP2) != (went in _HTTP2):
                         result["error"] = f"the request went out as {went}, not as written ({version})"
-                    shown = agentpolicy.accounts.shown      # (a hunt searches what it is shown)
-                    text = shown(resp.text)
+                    shown, hidden = agentpolicy.accounts.shown, agentpolicy.accounts.hidden      # (a hunt searches what it is shown)
+                    text = shown(resp.text, resp)
                     # grep-match: search each string in the response BODY (before truncation)
                     if grep_terms:
                         result["grep"] = [(t in text) for t in grep_terms]
                     if job["extract"] or job["recursive"]:
-                        full = shown(session.response_text(resp))
+                        full = shown(session.response_text(resp), resp)
                         # off the event loop: a slow pattern is cut by payloads' time limit, not by freezing the engine
                         got = await asyncio.to_thread(lambda: [payloads.extract_ex(rx, full) for rx in job["extract"]])
                         result["extract"] = [v for v, _ in got]
@@ -503,7 +503,7 @@ async def _attack(job_id: str) -> None:
                     status_line = (
                         f"{resp.http_version} {resp.status_code} {resp.reason_phrase}"
                     )
-                    hdrs = "\n".join(f"{k}: {v}" for k, v in resp.headers.multi_items())
+                    hdrs = "\n".join(f"{k}: {v}" for k, v in hidden(agentpolicy.accounts.mine(), [list(h) for h in resp.headers.multi_items()]))
                     _keep_exchange(job, index, sent_raw, status_line + "\n" + hdrs + "\n\n" + text
                                    + ("\n\n[... truncated ...]" if truncated else ""))
                     if job["save_history"]:

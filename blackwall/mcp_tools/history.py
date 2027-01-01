@@ -68,7 +68,8 @@ def get_history(
     path; `scheme` appears only when it is not https and `port` only when it is not the
     scheme's default). A long path is cut at max_path_chars and marked `path_truncated`.
     Password values in the path's query are shown as "«masked»" and named in `masked_fields`.
-    Call get_flow with a returned id for the full request/response.
+    Call get_flow with a returned id for the full request/response. A row with "outline": true (only in a hunt) is a request of
+    the user's that you get no more of: values are "«hidden»" and searches see only what the row shows.
 
     Args:
         q: search text within url / host / method (optional).
@@ -132,6 +133,8 @@ def get_history(
             row["path_truncated"] = True
         if url_masked:
             row["masked_fields"] = url_masked
+        if f.get("outline"):
+            row["outline"] = True
         scheme = f.get("scheme") or "https"
         if scheme != "https":
             row["scheme"] = scheme
@@ -183,6 +186,8 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
     Real binary content (images, archives) is shown as "[binary N bytes]".
     A chunked request body the proxy captured is shown decoded, without its Transfer-Encoding header.
     When address and headers have more than 20000 characters, each is cut and says so.
+    In a hunt, a request that neither you nor an account of the run sent comes as an outline: address, parameter names, status, type,
+    sizes and "not_shown" (why). Ask the same address yourself.
 
     Args:
         flow_id: the flow id from get_history.
@@ -207,6 +212,9 @@ def get_flow(flow_id: int, max_body_chars: int = MAX_BODY_CHARS, parts: Optional
         r = c.get(f"/api/flows/{flow_id}")
     engine._raise_for(r)
     f = r.json()
+    if f.get("not_shown"):
+        return {"id": f["id"], "url": f["url"], "method": f["method"][:MAX_METHOD], "status": f.get("status_code"),
+                **{k: f.get(k) for k in ("body_parameters", "req_size", "content_type", "resp_size", "not_shown")}}
 
     def _body(b: dict, text: Optional[str]) -> str:
         if not b or b.get("size", 0) == 0:

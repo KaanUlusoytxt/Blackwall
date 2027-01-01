@@ -547,7 +547,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         d, bad = read(n)
         if bad:
             return bad
-        first_reads.append(accounts.shown(_text(d)))
+        first_reads.append(accounts.shown(_text(d), d))
         if marker not in first_reads[-1]:
             continue
         if n > 1:
@@ -572,7 +572,7 @@ def _state_change(p: dict, rp: Replayer) -> dict:
         d, bad = read(n)
         if bad:
             return bad
-        first_reads.append(accounts.shown(_text(d)))
+        first_reads.append(accounts.shown(_text(d), d))
         if _holds(d, marker):
             return _fail(f"the control action (flow {cid}) also produces the marker: the read after it already shows it "
                          f"({extra['diff']})", rp) | extra

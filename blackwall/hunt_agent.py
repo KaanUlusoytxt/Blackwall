@@ -282,6 +282,7 @@ The operator logged in for you: the task names each account and the number of a 
   gets the data as well, the engine cannot prove it: record it without a proof, with A's request and B's own view in
   flow_ids and B's text in evidence.
 - One account: an access bug is a candidate as well, unless you can register the others.
+- A request in History with "outline": true is the operator's own: no values, no replay. Ask the same address yourself.
 - Change only data of these accounts and of those you registered. What would log an account out, change its password,
   e-mail address or second factor, or delete it waits for a human ("pending approval"): leave it, it ends your access.
 - "account_state" in a result: that account is logged out and stays closed for the rest of the run. Record what you have

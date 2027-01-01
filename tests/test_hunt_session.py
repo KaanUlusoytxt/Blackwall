@@ -135,9 +135,92 @@ def test_two_working_sessions_start_although_every_page_differs_a_little(lab):
     r = lab.mint(a, b)
     assert r.status_code == 200 and r.json()["sessions"] == [{"name": "A", "flow_id": a}, {"name": "B", "flow_id": b}]
     assert ALICE not in r.text and BOB not in r.text
-    assert agentpolicy.status(r.json()["id"])["requests"]["used"] == 6          # each with the session, a broken one and the other one
+    assert agentpolicy.status(r.json()["id"])["requests"]["used"] == 8          # each with the session, a broken one, the other one and once more
     assert [(x["summary"]["session"], x["requests"]) for x in _audit(lab) if x["tool"] == "session_check"] == \
-        [("B", 1), ("A", 1), ("B", 2), ("A", 2)]
+        [("B", 1), ("A", 1), ("B", 1), ("A", 1), ("B", 2), ("A", 2)]
+
+
+def test_two_users_that_only_a_random_address_tells_apart(lab):
+    mail = {ALICE: "9f3ac1d27be84410@box.example.test", BOB: "c07e5512afd94b38@box.example.test"}
+    show = {"value": lambda sid: mail[sid]}
+    lab.site.pages["/me"] = lambda req: Srv.reply(f"<h1>My account</h1><p>{show['value'](sid)}</p><p>{TEXT}</p>".encode()) if (
+        sid := lab.site.sid(req)) in mail else Srv.reply(b"", "302 Found", "Location: /login\r\n")
+    a, b = lab.user("/me", ALICE), lab.user("/me", BOB)
+    assert lab.mint(a, b).status_code == 200
+    show["value"] = lambda sid: mail[sid].partition("@")[0]
+    said = lab.mint(lab.user("/me", ALICE), lab.user("/me", BOB)).json()["detail"]
+    assert "except for values that look random" in said and "9f3ac1d2" not in said
+    show["value"] = lambda sid: "welcome"
+    assert "look random" not in lab.mint(lab.user("/me", ALICE), lab.user("/me", BOB)).json()["detail"]
+
+
+def test_a_hunt_does_not_start_with_a_session_that_the_comparison_ended(lab):
+    def own_page(user, sid):
+        def page(req):
+            if lab.site.sid(req) != sid and lab.site.sid(req) in (ALICE, BOB):
+                lab.site.who.pop(lab.site.sid(req), None)                   # somebody asks for another user's page: out
+            return Srv.reply(f"<p>Account of {user}</p><p>{TEXT}</p>".encode()) if lab.site.who.get(lab.site.sid(req)) == user else \
+                Srv.reply(b"", "302 Found", "Location: /login\r\n")
+        return page
+    lab.site.pages |= {"/u/alice": own_page("alice", ALICE), "/u/bob": own_page("bob", BOB)}
+    r = lab.mint(lab.user("/u/alice", ALICE), lab.user("/u/bob", BOB))
+    assert r.status_code == 400 and "no longer after the pages of the accounts were compared" in r.json()["detail"], r.text
+    assert "start with this account alone" in r.json()["detail"]
+
+
+def _agent(req):
+    return (re.search(rb"(?im)^user-agent: *(.*?)\r$", req) or [b"", b""])[1].decode()
+
+
+@pytest.fixture
+def bound(lab):
+    """A site that ends a session as soon as another browser uses it."""
+    agents, answer = {}, lab.site.srv.respond
+
+    def strict(req):
+        sid = lab.site.sid(req)
+        if sid in lab.site.who and agents.setdefault(sid, _agent(req)) != _agent(req):
+            lab.site.who.pop(sid)
+        return answer(req)
+    lab.site.srv.respond = strict
+    return agents
+
+
+def test_a_session_goes_with_the_browser_it_was_recorded_in(lab, bound):
+    """Every tool; a User-Agent that the agent wrote itself is sent as it is."""
+    a, b = (lab.user(sid=sid, headers=[["User-Agent", f"Mozilla/5.0 ({sid[:2]})"]]) for sid in (ALICE, BOB))
+    lab.human.post("/api/agent/policy", json={"approval": {"race": "allow"}})
+    h = lab.start(a, b)
+    origin = lab.site.origin
+    lab.site.pages["/index"] = lambda req: Srv.reply(b'<a href="/deep">x</a>', extra="Content-Type: text/html\r\n")
+    mine = _send(lab, "/account", a)["flow_id"]
+    _send(lab, "/orders", mine), _send(lab, "/account", b), _send(lab, "/account", None)
+    mcp_server.run_race(origin + "/open", session_from_flow_id=a, copies=2)
+    mcp_server.run_race(origin + "/open", requests=[{"headers": {"Cookie": "sid=x"}}, {"session_from_flow_id": b}])
+    mcp_server.run_intruder("GET /p§1§ HTTP/1.1\n\n", [["1", "2"]], target=origin, session_from_flow_id=b)
+    for got in (mcp_server.crawl(origin + "/index", session_from_flow_id=a), mcp_server.discover_content(origin + "/", session_from_flow_id=b)):
+        end = time.monotonic() + 30
+        while got["state"] == "running" and time.monotonic() < end:
+            time.sleep(0.05)
+            got = mcp_server.get_target_job(got["job_id"])
+    _wait_job(h.c, f"/api/tools/job/{h.c.post('/api/authz', json={'flow_ids': [mine, a], 'low_from_flow_id': b}).json()['job_id']}")
+    want = {ALICE: "Mozilla/5.0 (al)", BOB: "Mozilla/5.0 (bo)"}
+    used = [(lab.site.sid(r), _agent(r)) for r in lab.site.srv.requests]
+    assert len(used) > 20 and {(s, want.get(s, want[ALICE])) for s, _ in used} == set(used), set(used)
+    assert lab.site.who[ALICE] == "alice" and lab.site.who[BOB] == "bob"
+    assert all(x.down is None for x in h.accounts)
+    _send(lab, "/open", a, headers=[["user-agent", "own"]])
+    assert _agent(lab.site.srv.requests[-1]) == "own"
+
+
+def test_without_a_recorded_browser_nothing_is_added(lab):
+    a, b = lab.user(sid=ALICE), lab.user(sid=BOB, headers=[["User-Agent", "B/1"]])
+    lab.start(a, b)
+    _send(lab, "/account", a), _send(lab, "/account", b), _send(lab, "/open", None)
+    assert [_agent(r) for r in lab.site.srv.requests] == ["", "B/1", ""]
+    lab.start()
+    _send(lab, "/open", None)
+    assert _agent(lab.site.srv.requests[-1]) == ""
 
 
 def test_a_recorded_request_that_asks_only_for_changes_starts_too(lab):
@@ -305,23 +388,14 @@ def test_run_authz(lab):
     for kw in ({"low_from_flow_id": theirs}, {"low_from_flow_id": b, "priv_from_flow_id": theirs}):
         r = ask(flow_ids=[a], **kw)
         assert r.status_code == 400 and "may use only the session" in r.json()["detail"], r.text
-    r = ask(flow_ids=[theirs], low_from_flow_id=b)          # its recorded session would be replayed
-    assert r.status_code == 400 and "give priv_from_flow_id" in r.json()["detail"]
+    for kw in ({}, {"priv_from_flow_id": a}):               # its recorded session would be replayed
+        r = ask(flow_ids=[theirs], low_from_flow_id=b, **kw)
+        assert r.status_code == 403 and accounts.NOT_REPLAYED in r.json()["detail"]
     assert not lab.seen()
-    job = ask(flow_ids=[theirs, a], low_from_flow_id=b, priv_from_flow_id=a).json()["job_id"]
+    job = ask(flow_ids=[theirs, a], low_from_flow_id=b).json()["job_id"]
     done = _wait_job(h.c, f"/api/tools/job/{job}")
     assert done["state"] == "done" and len(done["rows"]) == 2 and set(lab.seen()) == {ALICE, BOB}
     assert not any(v in g for g in h.got for v in (ALICE, BOB, OTHER))
-
-
-def test_run_authz_endpoint_holds_the_limit_itself(lab, monkeypatch):
-    """Not only the plan: a recorded request that the plan did not see."""
-    from blackwall.agentpolicy import authz_plan
-    b, theirs = lab.user(sid=BOB), lab.user("/orders")
-    h = lab.start(b)
-    monkeypatch.setattr(authz_plan, "replayed", lambda bases, priv, use=True, real=accounts.replayed: real(bases, priv) if use else (bases, [], []))
-    r = h.c.post("/api/authz", json={"flow_ids": [theirs], "low_from_flow_id": b})
-    assert r.status_code == 403 and "give priv_from_flow_id" in r.json()["detail"] and not lab.seen()
 
 
 def test_intruder_and_raw_send_have_only_what_is_typed(lab):
@@ -329,7 +403,7 @@ def test_intruder_and_raw_send_have_only_what_is_typed(lab):
     theirs = lab.user("/account", headers=[["X-CSRF-Token", CSRF], ["Authorization", "Bearer tok.99887766554433"]])
     h = lab.start(lab.user(sid=ALICE))
     flow = mcp_server.get_flow(theirs)
-    assert "Cookie: lang=«hidden»; sid=«hidden»\n" in flow["request"] and "session_by_engine" not in flow
+    assert flow["not_shown"] and "session_by_engine" not in flow
     for v in (OTHER, CSRF, "tok.99887766554433"):
         assert not any(v in g for g in h.got) and v not in json.dumps(flow)
         found = h.c.get("/api/flows", params={"body_q": v}).json()
@@ -666,25 +740,6 @@ def test_ids_and_words_that_a_cookie_repeats_stay_readable():
     assert got["body"] == "user 10001234 a.b@example.test uses dark-mode: «session A» «session A»"
     assert got["req_headers"] == [["Cookie", "; ".join(f"{n}=«session A»" for n in ("sid", "user_id", "auth_user", "mail", "theme", "session"))],
                                   ["X-Id", "10001234"]]
-
-
-def test_the_users_own_session_headers_and_tokens_in_pages_are_hidden(lab):
-    """Under a name that no rule knows, in the page that brought it, and in the bytes of a raw send."""
-    lab.site.pages["/boot"] = lambda req: Srv.reply(b'{"token": "q9w8e7r6t5y4u3i2o1", "plan": "basic"}')
-    boot = lab.user("/boot", "")
-    theirs = lab.user("/account", "", headers=[["X-Acme", "q9w8e7r6t5y4u3i2o1"], ["Accept", "text/html"]])
-    lab.human.post("/api/agent/policy", json={"approval": {"raw": "allow"}})
-    lab.agent.headers["X-Blackwall-Token"] = lab.human.post("/api/agent/tokens", json={"label": "cage"}).json()["token"]
-    host = f"Host: 127.0.0.1:{lab.site.srv.port}"
-    raw = lab.agent.post("/api/raw/send", json={"host": "127.0.0.1", "port": lab.site.srv.port, "payloads_base64": [base64.b64encode(
-        f"POST /open HTTP/1.1\r\n{host}\r\nContent-Length: 9\r\n\r\nx=1234567GET / HTTP/1.1\r\n{host}\r\nCookie: sid={OTHER[::-1]}\r\n\r\n".encode()).decode()]})
-    assert raw.status_code == 200 and OTHER[::-1] in json.dumps(_flow(raw.json()["results"][0]["flow_id"])), raw.text
-    h = lab.start(lab.user(sid=ALICE))
-    assert '{"token": "«hidden»", "plan": "basic"}' in mcp_server.get_flow(boot)["response"]
-    assert "X-Acme: «hidden»" in (shown := mcp_server.get_flow(theirs)["request"]) and "Accept: text/html" in shown and "Host: 127" in shown
-    for f in [x["id"] for x in h.c.get("/api/flows").json()["flows"]]:
-        h.c.get(f"/api/flows/{f}")
-    assert not any(v in g for g in h.got for v in ("q9w8e7r6t5y4u3i2o1", OTHER[::-1], ALICE))
 
 
 def test_the_audit_log_holds_no_value_either(lab):

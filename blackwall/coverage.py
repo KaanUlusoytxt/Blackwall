@@ -29,7 +29,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 from blackwall import config, db
@@ -184,7 +184,7 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
           limit: int = DEFAULT_LIMIT, host_filter: Optional[Callable[[str], bool]] = None,
           row_filter: Optional[Callable[[dict], bool]] = None,
           hide: Optional[Callable[[str], bool]] = None, include_options: bool = False,
-          offset: int = 0) -> dict:
+          offset: int = 0, view: Any = None) -> dict:
     """Coverage of History: ``{"summary": {...}, "endpoints": [rows]}``.
 
     ``host``: only this host (``name`` or ``name:port``). ``host_filter`` (agent callers): only hosts for
@@ -194,7 +194,8 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
     always counts every endpoint, also past ``limit`` and with ``untested_only``. ``offset`` skips that many
     rows (paging); ``summary.rows`` is the number of rows the filter gives, ``rows_truncated`` says more rows
     follow this page. OPTIONS endpoints are
-    left out of rows and counts unless ``include_options``; ``summary.options_excluded`` counts them."""
+    left out of rows and counts unless ``include_options``; ``summary.options_excluded`` counts them. ``view``: a hunt's
+    (``agentpolicy.accounts.View``); of a request that it may not read as a whole only the outline is counted."""
     limit = max(1, min(int(limit), MAX_LIMIT))
     offset = max(0, int(offset))
     where, args = [], []
@@ -230,6 +231,9 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
             continue
         if row_filter is not None and not row_filter({"host": r["host"], "url": r["url"]}):
             continue
+        outline = view is not None and not view.open(r["id"])
+        if outline:
+            path = view.address(path, r["id"])
         scheme = (r["scheme"] or "https").lower()
         key = (str(r["method"]).upper(), scheme, r["host"].lower(), int(r["port"] or 0), normalize_path(path))
         ep = eps.get(key)
@@ -253,7 +257,7 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
         for h in headers:
             name = str(h[0]).lower() if h else ""
             if name in ("cookie", "authorization"):
-                ep.auth = True
+                ep.auth = ep.auth or not outline
             elif name == "content-type":
                 ctype = str(h[1]).lower()
         ep.add_params(_query_names(path))
@@ -268,7 +272,8 @@ def build(conn: sqlite3.Connection, *, host: Optional[str] = None, untested_only
                                       chunk):
             ep, ct = wanted[fid]
             if len(ep.params) < MAX_PARAMS:
-                ep.add_params(_body_names(body if isinstance(body, bytes) else (body or "").encode(), ct))
+                ep.add_params(_body_names(body if isinstance(body, bytes) else (body or "").encode(), ct) if view is None or view.open(fid)
+                              else view.more(fid)["body_parameters"])
     all_eps = list(eps.values())
     options_excluded = 0
     if not include_options:

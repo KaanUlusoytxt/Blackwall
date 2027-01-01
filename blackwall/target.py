@@ -314,26 +314,28 @@ def _default_port(scheme: Optional[str]) -> int:
     return 443 if (scheme or "").lower() in ("https", "wss") else 80
 
 
-def _discovered(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]], host: Optional[str] = None):
+def _discovered(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]], host: Optional[str] = None, view: Any = None):
     """Rows of ``discovered`` (of ``host``, else all). With ``flow_ok``, only the links whose source flow it
     accepts (it gets ``{"host", "url"}`` of the flow, or None: no source flow known, e.g. the browser crawl, or
-    the flow was deleted)."""
+    the flow was deleted). ``view``: see ``sitemap``."""
     where, args = ("WHERE d.host=?", (host,)) if host else ("", ())
-    rows = conn.execute("SELECT d.url, d.host, d.path, d.kind, f.host AS src_host, f.url AS src_url FROM discovered d"
+    rows = conn.execute("SELECT d.url, d.host, d.path, d.kind, f.host AS src_host, f.url AS src_url, f.id AS src_id FROM discovered d"
                         f" LEFT JOIN flows f ON f.id = d.source_flow {where} ORDER BY d.id", args)
     if flow_ok is None:
         return list(rows)
     return [r for r in rows
-            if flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)]
+            if flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)
+            and (view is None or view.open(r["src_id"]))]
 
 
 def sitemap(conn, host: Optional[str] = None,
-            flow_ok: Optional[Callable[[Optional[dict]], bool]] = None) -> dict:
+            flow_ok: Optional[Callable[[Optional[dict]], bool]] = None, view: Any = None) -> dict:
     """Hosts with counts; with ``host``, its nodes (requested + discovered), one per origin (scheme + port) and
     path: ``/a`` on http:80 and on https:443 are two nodes. ``flow_ok`` (an agent caller) is asked about every
     flow (``{"host", "url"}``): a flow it refuses adds no node, parameter or count, and a link found in its
     response is not shown (e.g. a reset link in an out-of-scope webmail reached with ``Host: other``).
-    ``unanalyzed``: responses not read for links yet (a big import); the next call goes on with them."""
+    ``unanalyzed``: responses not read for links yet (a big import); the next call goes on with them. ``view``: a hunt's
+    (``agentpolicy.accounts.View``): no link from a response that it may not read, and of such a request only the outline."""
     init(conn)
     unread = _analyze(conn, flow_ok)
     hosts: dict[str, dict] = {}
@@ -346,7 +348,7 @@ def sitemap(conn, host: Optional[str] = None,
         for r in conn.execute("SELECT host, url FROM flows WHERE source<>'intruder'"):
             if flow_ok({"host": r["host"], "url": r["url"]}):
                 hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["requests"] += 1
-        for r in _discovered(conn, flow_ok):
+        for r in _discovered(conn, flow_ok, view=view):
             hosts.setdefault(r["host"], {"host": r["host"], "requests": 0, "discovered": 0})["discovered"] += 1
     out: dict[str, Any] = {"hosts": sorted(hosts.values(), key=lambda h: h["host"]), "unanalyzed": unread}
     if not host:
@@ -356,7 +358,7 @@ def sitemap(conn, host: Optional[str] = None,
                           " AND source<>'intruder' ORDER BY id", (host,)):
         if flow_ok is not None and not flow_ok({"host": host, "url": r["url"]}):
             continue
-        p, _, query = (r["path"] or "/").partition("?")
+        p, _, query = ((r["path"] or "/") if view is None else view.address(r["path"] or "/", r["id"])).partition("?")
         scheme = (r["scheme"] or "").lower()
         port = r["port"] or _default_port(scheme)
         n = nodes.setdefault((scheme, port, p), {
@@ -372,7 +374,7 @@ def sitemap(conn, host: Optional[str] = None,
             name = kv.split("=", 1)[0]
             if name and name not in n["params"]:
                 n["params"].append(name)
-    for r in _discovered(conn, flow_ok, host):
+    for r in _discovered(conn, flow_ok, host, view):
         try:
             sp = urlsplit(wire_url(r["url"]))       # (rows of an older version hold the link as the page wrote it)
             p = sp.path or "/"
@@ -500,6 +502,7 @@ async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
         async with loan.turn(job["concurrency"] == 1) if loan else contextlib.nullcontext():
             if loan:
                 headers = await loan.put_on(url, headers)
+            headers = agentpolicy.accounts.dressed(url, headers, typed=False)
             resp, req, _raw, _notes = await session.send_async(
                 client, tool=tool, method="GET", url=url, headers=headers, body=None,
                 follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))

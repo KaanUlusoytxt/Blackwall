@@ -96,6 +96,7 @@ def page_fetch(allowed: Optional[list[str]], count: Callable[[int], None], over:
         if why := over():
             raise headless.Refused(why)
         m = as_repeater(r, SEND_TIMEOUT_S)
+        m.headers = agentpolicy.accounts.dressed(m.url, m.headers, typed=False)
         key = (agentpolicy.current.get() or ("", ""))[0]
         why, give_back = (None, lambda: None) if paid else agentpolicy.charge_page_request(m.model_dump_json().encode())
         if why:
@@ -255,7 +256,7 @@ def _visit(h: headless.Headless, b: BrowseIn, cookies: Any, out: dict) -> None:
             try:
                 value = h.script(b.script)
                 text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-                out["script_value"] = value if len(text) <= MAX_TEXT else f"{agentpolicy.accounts.shown(text)[:MAX_TEXT]}\n\n...[cut: {len(text)} characters; return less from the script]"
+                out["script_value"] = value if len(text) <= MAX_TEXT else f"{agentpolicy.accounts.shown(text, None)[:MAX_TEXT]}\n\n...[cut: {len(text)} characters; return less from the script]"
             except (headless.HeadlessError, cdp.CDPError) as exc:       # (a promise that never ends, a value that is no JSON)
                 out["script_error"] = str(exc)
         out |= h.state(2 * MAX_TEXT if agentpolicy.accounts.mine() else b.max_text, MAX_ELEMENTS)
