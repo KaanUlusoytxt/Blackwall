@@ -85,6 +85,8 @@ def lab(agent_api, monkeypatch):
     _set_scope("127.0.0.1")
     monkeypatch.setenv("BLACKWALL_ALLOWED_HOSTS", "127.0.0.1")
     monkeypatch.setattr(mcp_engine, "_check_blackwall_running", lambda: None)
+    monkeypatch.setattr(mcp_engine, "_accounts_told", set())
+    monkeypatch.setattr(hunt_login, "CONFIRM_S", 0.0)
     accounts._held.clear()
 
     def user(path="/account", sid=OTHER, method="GET", headers=(), **kw):
@@ -528,7 +530,7 @@ def test_a_site_that_renews_gives_other_cookies_too(lab):
     _send(lab, "/drop", a)
     assert "Account of alice" in _send(lab, "/account", a)["body"] and len(lab.seen()) == 2       # nothing to ask about
     _send(lab, "/visitor", a)                               # taken at once: the next answer says that it was wrong
-    assert _send(lab, "/account", a)["status"] == 302 and lab.seen()[-1].startswith("visitor.")
+    assert _send(lab, "/account", a)["status"] == 302 and [s[:4] for s in lab.seen()[-2:]] == ["visi", "new."]      # (and is asked about)
     assert "Account of alice" in _send(lab, "/account", a)["body"]
 
 
@@ -609,15 +611,15 @@ def test_check_says_whether_an_account_is_still_logged_in(lab):
     h = lab.start(lab.user(sid=ALICE))
     tok = agentpolicy.current.set((h.id, h.id))
     try:
-        assert hunt_login.check("A") == (True, "logged in")
+        assert hunt_login.check(h.accounts[0]) == (True, "logged in")
         lab.site.strict = True
         _send(lab, "/renew", h.accounts[0].flow_id)
-        assert hunt_login.check("A")[0] and h.accounts[0].rows and h.accounts[0].doubt is None       # with the newest cookies
+        assert hunt_login.check(h.accounts[0])[0] and h.accounts[0].rows and h.accounts[0].doubt is None       # with the newest cookies
         lab.site.who.clear()
-        ok, why = hunt_login.check("A")
+        ok, why = hunt_login.check(h.accounts[0])
         assert ok is False and "no longer accepts this session" in why
         lab.site.pages["/account"] = lambda req: Srv.reply(b"", "503 Busy")
-        assert hunt_login.check("A")[0] is None
+        assert hunt_login.check(h.accounts[0])[0] is None
     finally:
         agentpolicy.current.reset(tok)
 

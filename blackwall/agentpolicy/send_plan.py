@@ -8,7 +8,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 from blackwall.agentpolicy.account import carries_session
-from blackwall.agentpolicy.accounts import mine, with_session
+from blackwall.agentpolicy.accounts import Loan, lend, mine, with_session
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
 from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen, hide, inspect
 from blackwall.agentpolicy.facts import (
@@ -27,14 +27,15 @@ def _reason(text: str) -> str:
 
 class _Extras:
     """What the engine adds to the requests of one call when they go out, for the approval: session rules, cookie jar
-    (names only), plugins, followed redirects. The global headers are among the headers shown (``facts._as_sent``)."""
+    (names only), plugins, followed redirects, and the session a job was lent (``loan``). The global headers are among the
+    headers shown (``facts._as_sent``)."""
 
-    def __init__(self, tool: str, jar, follow: bool = False, plugins_run: bool = True) -> None:
+    def __init__(self, tool: str, jar, follow: bool = False, plugins_run: bool = True, loan: Optional[Loan] = None) -> None:
         from blackwall import config, db, plugins, session
         if jar and mine() is not None:
             raise RuleRefused("use_jar: a hunt does not use the cookies of Blackwall's cookie jar, they are the user's. Use "
                               "session_from_flow_id")
-        self.tool, self.follow, self.cfg = tool, follow, config.load()
+        self.tool, self.follow, self.cfg, self.loan = tool, follow, config.load(), loan
         self.rows, self.jar = [], session.jar_applies(self.cfg, tool, jar)
         if self.jar:
             conn = db.connect()
@@ -60,7 +61,8 @@ class _Extras:
         return out
 
     def session(self, url: str) -> bool:
-        """Does the engine put a session on a request to ``url``: a cookie of the jar, a global header, or what a macro brings?"""
+        """Does the engine put a session on a request to ``url``: a cookie of the jar, a global header, what a macro brings, or the
+        one the call named?"""
         import httpx
         from blackwall import config, session
         try:
@@ -68,7 +70,7 @@ class _Extras:
         except (httpx.InvalidURL, TypeError):
             return False
         jar = session.pick_for_url(self.rows, u) if self.jar else {}
-        return bool(self._rules(u.host)) or carries_session(
+        return self.loan is not None and self.loan.fits(url) or bool(self._rules(u.host)) or carries_session(
             [*config.active_headers(self.cfg), ("Cookie", "; ".join(f"{n}={c['value']}" for n, c in jar.items()))])
 
     def judge(self, fact: dict) -> dict:
@@ -87,6 +89,9 @@ class _Extras:
         except (httpx.InvalidURL, TypeError):
             return ()                       # the engine refuses it
         out = self._rules(u.host)
+        if self.loan is not None and self.loan.fits(url):
+            whose = f" (account {self.loan.account.name})" if self.loan.account else ""
+            out.append(f"the session of request {self.loan.flow_id}{whose} is added when it is sent")
         if self.jar:
             now = ""
             if names:
@@ -307,7 +312,8 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     from blackwall import approvalview
     facts = []
     shown: dict = {True: set(), False: set()}
-    extras, adds = _Extras("intruder", m.use_jar, m.follow_redirects), {}
+    loan = lend(m.session_from_flow_id, use=False) if m.session_from_flow_id is not None else None
+    extras, adds, elsewhere = _Extras("intruder", m.use_jar, m.follow_redirects, loan=loan), {}, None
     refused: Optional[list] = None if rec else []
     salt, seen = uuid.uuid4().hex, Seen()
     for n, values in enumerate(cases):
@@ -321,6 +327,8 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
         except ValueError:
             pass
         fact = extras.judge(_fact_from_text(concrete, connect, rec_why, extras.cfg, breaks=m.http2, seen=seen))
+        if loan and elsewhere != "":                # until one request goes where the session belongs
+            elsewhere = "" if loan.fits(fact["raw"][0]) else elsewhere or fact["raw"][0]
         if rec:
             if n == 0:      # does the target's answer decide the password or code? Then every request tries another one
                 one, two = (_fact_from_text(intruder_routes._concrete(segments, [v], in_body), connect)["found"].guesses
@@ -343,12 +351,15 @@ def _plan_intruder(m) -> tuple[int, list[dict], dict]:
     if refused:         # every row would end in this error: nobody is asked to approve it
         raise BadArgs("Intruder cannot send any of these requests as written (" + "; ".join(map(_reason, refused[:4]))
                       + ")" + (" over HTTP/2" if m.http2 else ". send_request can send one byte for byte"))
+    if loan and elsewhere:
+        lend(loan.flow_id, False, elsewhere)        # (says why not)
     per = _hops(m.follow_redirects)
     cost = len(cases) * per
     sizes = ([len(x) for x in m.payload_sets] if m.payload_specs is None else ["spec"] * len(m.payload_specs))
     summ = {"attack": m.attack, "payload_count": len(cases), "payload_sets": sizes[:10], "concurrency":
             max(1, min(m.concurrency, eng.MAX_CONCURRENCY)), "follow_redirects": m.follow_redirects,
-            **({"use_jar": True} if m.use_jar else {})}
+            **({"use_jar": True} if m.use_jar else {}),
+            **({"session_from_flow_id": m.session_from_flow_id} if loan else {})}
     return cost, facts, summ
 
 

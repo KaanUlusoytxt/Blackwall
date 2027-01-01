@@ -13,6 +13,7 @@ content discovery, and find comments / scripts / links / forms / emails.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import random
 import re
@@ -462,20 +463,54 @@ def _no_answer(job: dict, url: str, exc: Exception, began: float) -> None:
                         f"({type(exc).__name__}). What came after it was not requested.")
 
 
+def _logged_out(job: dict, why: str) -> None:
+    """The account whose session the job goes with is logged out (``agentpolicy.accounts``)."""
+    if job["state"] == "running":
+        job["state"], job["error"] = "error", f"stopped: {why}"
+
+
+def _listed(job: dict, flow_id: Optional[int], resp: httpx.Response) -> None:
+    """A page or a hit was listed. One that looks as if nobody was logged in is remembered for ``_without_visitors``."""
+    if at := resp.extensions.get("bw_visitor"):
+        job.setdefault("_visitors", {})[flow_id] = at
+
+
+def _without_visitors(job: dict, key: str) -> None:
+    """The end of a job whose account turned out to be logged out: what looked so since it was last seen logged in is a login page
+    and no page of the site, so it is counted and not listed."""
+    account = job["_loan"].account if job.get("_loan") else None
+    if account is None or account.down is None:
+        return
+    false = {fid for fid, at in job.get("_visitors", {}).items() if at > account.seen}
+    job["logged_out_answers"] = len(false)
+    job[key] = [r for r in job[key] if r.get("flow_id") not in false]
+
+
 async def _fetch(client: httpx.AsyncClient, tool: str, url: str, job: dict):
-    """GET for a job. ``httpsend.SendCancelled`` when the job was cancelled before the request went out."""
-    from blackwall import httpsend, session
+    """GET for a job, with the session it was lent when ``url`` is of its origin. ``httpsend.SendCancelled`` when the job was
+    cancelled before the request went out."""
+    from blackwall import agentpolicy, httpsend, session
+    loan = job.get("_loan")
+    loan = loan if loan is not None and loan.fits(url) else None
     if not _running(job):           # cancelled while it waited for its turn (semaphore, delay)
         raise httpsend.SendCancelled("cancelled before the request was sent")
     headers = [("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) Blackwall"), ("Accept", "*/*")]
     began = time.monotonic()
     try:
-        resp, req, _raw, _notes = await session.send_async(
-            client, tool=tool, method="GET", url=url, headers=headers, body=None,
-            follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
+        async with loan.turn(job["concurrency"] == 1) if loan else contextlib.nullcontext():
+            if loan:
+                headers = await loan.put_on(url, headers)
+            resp, req, _raw, _notes = await session.send_async(
+                client, tool=tool, method="GET", url=url, headers=headers, body=None,
+                follow_redirects=False, verify_tls=job["verify_tls"], should_send=lambda: _running(job))
     except httpx.TransportError as exc:
         _no_answer(job, url, exc, began)
         raise
+    except agentpolicy.accounts.SessionEnded as exc:        # found out by another call of the run
+        _logged_out(job, str(exc))
+        raise httpsend.SendCancelled("the session of the job is logged out")
+    if loan and (why := await loan.over()):
+        _logged_out(job, why)
     job["no_answer_in_a_row"] = job["_rounds"] = 0
     return resp, req
 
@@ -640,7 +675,7 @@ async def crawl(job: dict) -> None:
         """A page the crawl found is judged like the agent's own request; nobody can be asked here, so it is left out."""
         from blackwall import agentpolicy
         try:
-            why = await asyncio.to_thread(agentpolicy.page_refusal, url)
+            why = await asyncio.to_thread(agentpolicy.page_refusal, url, job.get("_loan"))
         except Exception:  # noqa: BLE001 — what cannot be judged is not sent, and does not end the crawl
             why = "unreadable"
         if why:
@@ -680,6 +715,7 @@ async def crawl(job: dict) -> None:
                 page = {"url": url, "status": resp.status_code, "length": len(resp.content),
                         "depth": depth, "flow_id": fid, "error": _cut(resp)}
                 job["pages"].append(page)
+                _listed(job, fid, resp)
                 try:
                     nexts = _page_links(conn, job, url, resp, fid)
                 except Exception as exc:  # noqa: BLE001 — one page the parser cannot take never ends the crawl
@@ -717,6 +753,7 @@ async def crawl(job: dict) -> None:
             await asyncio.gather(*(worker(client) for _ in range(job["concurrency"])))
     finally:
         conn.close()
+        _without_visitors(job, "pages")
         if job["state"] == "running":
             job["state"] = "done"
 
@@ -886,6 +923,7 @@ async def discover(job: dict) -> None:
                 loc = resp.headers.get("location", "")
                 job["hits"].append({"url": url, "status": resp.status_code, "length": len(resp.content),
                                     "location": loc, "flow_id": fid, "depth": depth})
+                _listed(job, fid, resp)
                 is_dir = not ext and (resp.is_redirect and loc.rstrip("/").endswith(word) and loc.endswith("/")
                                       or url.endswith("/"))
                 if is_dir:
@@ -961,5 +999,6 @@ async def discover(job: dict) -> None:
             await scan_dir(client, job["base_url"], 0)
     finally:
         conn.close()
+        _without_visitors(job, "hits")
         if job["state"] == "running":
             job["state"] = "done"

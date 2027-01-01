@@ -277,9 +277,12 @@ def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
         if job.get("skipped_by_policy"):        # found, but send_request would need an approval for them
             out["skipped_by_policy"] = job["skipped_by_policy"]
     else:
+        if job.get("words_left_out"):           # with a session: a logout, a deletion, a change of the account
+            out["words_left_out"] = job["words_left_out"]
         out.update({k: job.get(k) for k in ("base_url", "total", "error_count")})
         if job.get("errors"):
             out["errors"] = [_clip(e) for e in job["errors"][-5:]]
+    out.update({k: job[k] for k in ("session_headers_from_flow", "logged_out_answers") if k in job})
     if job.get("robots_truncated"):
         out["robots_truncated"] = True          # a very long robots.txt: not every path in it was read
     if job.get("state") == "running":
@@ -288,9 +291,14 @@ def _target_compact(job: dict, max_items: int = MAX_TARGET_ROWS) -> dict:
                        f"for the result (wait_s=45 waits for it)")
     elif f"{key}_more" in out:
         out["hint"] = f"{out[f'{key}_more']} more: get_target_job('{job.get('id')}', max_items={len(rows)}) shows all"
+    out = engine._with_account_state(out, job)
     # (only what the job says about the end of its run: an older answer of the target says nothing about now)
     return targetwatch.saw(out, str(job.get("start_url") or job.get("base_url") or ""),
                            [False] * int(job.get("no_answer_in_a_row") or 0))
+
+
+def _session(flow_id: Optional[int]) -> dict:
+    return {} if flow_id is None else {"session_from_flow_id": flow_id}
 
 
 def _start_target_job(path: str, body: dict, timeout: float, max_items: int) -> dict:
@@ -315,6 +323,7 @@ def crawl(
     delay_ms: int = 0,
     max_items: int = MAX_TARGET_ROWS,
     timeout: float = 120.0,
+    session_from_flow_id: Optional[int] = None,
 ) -> dict:
     """Crawl a site (plain HTTP crawler, no browser): breadth-first over same-host GET links from start_url.
     Every page is stored in History (source "crawler") and found links go into the site map (get_sitemap).
@@ -342,6 +351,8 @@ def crawl(
         max_items: most crawled pages returned (the job keeps all).
         timeout: seconds to wait. The crawl keeps running in Blackwall after that (state "running"): read the
             rest with get_target_job(job_id), do not call crawl again (that would send every request again).
+        session_from_flow_id: only in a hunt: crawl with the session of this request (an account of the hunt, or one you
+            sent). It goes to its own scheme, host and port only; the crawl ends when the account is logged out.
     """
     engine._check_blackwall_running()
     engine._require_allowed(_url_host(start_url))
@@ -350,7 +361,7 @@ def crawl(
         raise ValueError("exclude terms may not contain '|'")
     body = {"start_url": start_url, "max_pages": max_pages, "max_depth": max_depth,
             "exclude": "|".join(terms), "submit_get_forms": submit_get_forms, "fetch_resources": fetch_resources,
-            "robots": robots, "delay_ms": delay_ms, "js": False, "submit_post_forms": False}
+            "robots": robots, "delay_ms": delay_ms, "js": False, "submit_post_forms": False} | _session(session_from_flow_id)
     return _start_target_job("/api/target/crawl", body, timeout, max_items)
 
 
@@ -363,6 +374,7 @@ def discover_content(
     delay_ms: int = 0,
     max_items: int = MAX_TARGET_ROWS,
     timeout: float = 120.0,
+    session_from_flow_id: Optional[int] = None,
 ) -> dict:
     """Content discovery (like dirb / ffuf): GET base_url's directory + word [+ "." + extension] for every
     word x extension (and the bare word); a random path per extension first gives the "not found"
@@ -388,11 +400,14 @@ def discover_content(
         max_items: most hits returned (the job keeps all).
         timeout: seconds to wait. The job keeps running in Blackwall after that (state "running"): read the rest
             with get_target_job(job_id), do not call discover_content again (that would send every request again).
+        session_from_flow_id: only in a hunt: search with the session of this request (an account of the hunt, or one
+            you sent). Words that look like a logout, a deletion or a change of the account are not tried
+            (words_left_out); the search ends when the account is logged out.
     """
     engine._check_blackwall_running()
     engine._require_allowed(_url_host(base_url))
     body = {"base_url": base_url, "wordlist": wordlist or None, "words": [str(w) for w in (extra_words or [])],
-            "extensions": [str(e) for e in (extensions or [])], "recursion": 0, "robots": False, "delay_ms": delay_ms}
+            "extensions": [str(e) for e in (extensions or [])], "recursion": 0, "robots": False, "delay_ms": delay_ms} | _session(session_from_flow_id)
     return _start_target_job("/api/target/discover", body, timeout, max_items)
 
 

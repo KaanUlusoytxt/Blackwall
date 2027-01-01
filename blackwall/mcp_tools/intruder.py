@@ -85,6 +85,7 @@ def run_intruder(
     max_wait: float = 60.0,
     use_jar: bool = False,
     allow_foreign_host: bool = False,
+    session_from_flow_id: Optional[int] = None,
 ) -> dict:
     """Replay a raw request with payloads (Blackwall Intruder) and return the result table.
 
@@ -130,6 +131,9 @@ def run_intruder(
             outside the scope fails it unless allow_foreign_host=True (then the row says foreign_host and
             the agent audit log records it; a shared front end may answer for another site); another
             in-scope name goes (virtual_host). A fixed Host that is refused stops the call up front.
+        session_from_flow_id: only in a hunt: every request goes with the session of this request (an account of the
+            hunt, or one you sent), put on by Blackwall. Cookies in request_text stay, each by its name, so a payload
+            can be in one (Cookie: TrackingId=§x§). When the account is logged out meanwhile, the attack ends.
     """
     import time as _time
 
@@ -173,6 +177,8 @@ def run_intruder(
         payload["allow_foreign_host"] = True
     if specs is not None:
         payload["payload_specs"] = specs
+    if session_from_flow_id is not None:
+        payload["session_from_flow_id"] = session_from_flow_id
     with engine._client() as c:
         r = c.post("/api/intruder/start", json=payload)
         engine._raise_for(r)
@@ -249,8 +255,10 @@ def run_intruder(
         "grep_terms": grep_terms,
         "note": note,
         **({"scheme_note": scheme_note} if scheme_note else {}),
+        **{k: data[k] for k in ("session_headers_from_flow", "cookies_skipped_bot_check") if k in data},
     }
     out.update(_intruder_rows(results))
+    out = engine._with_account_state(out, data)
     return targetwatch.saw(out, f"{scheme}://[{host}]:{port}/" if ":" in host else f"{scheme}://{host}:{port}/",
                            [not targetwatch.unanswered(r["status"], r["error"]) for r in results])
 

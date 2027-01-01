@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 import secrets
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 
@@ -151,6 +151,17 @@ def _origin(url: str) -> tuple[str, str, Optional[int]]:
         return scheme, (u.host or "").lower(), u.port or {"http": 80, "https": 443}.get(scheme)
     except Exception:  # noqa: BLE001 - reading the host of http://xn--/ raises too
         return "", "", None
+
+
+_accounts_told: set[str] = set()        # a hunt's accounts that the agent knows to be logged out
+
+
+def _with_account_state(out: dict, data: Any) -> dict:
+    """``out``, the result of a tool, with the ``account_state`` of the engine's answer ``data``: once for each account, as every
+    later use of it is refused with the same words."""
+    new = {k: v for k, v in (data.get("account_state") or {}).items() if k not in _accounts_told} if isinstance(data, dict) else {}
+    _accounts_told.update(new)
+    return {"account_state": new, **out} if new else out
 
 
 def _client() -> httpx.Client:

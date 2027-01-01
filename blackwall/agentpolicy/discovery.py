@@ -5,9 +5,10 @@ import re
 import time
 from typing import Any, Optional
 
+from blackwall.agentpolicy.accounts import Loan, lend
 from blackwall.agentpolicy.base import BadArgs, CATEGORIES, OUT_OF_SCOPE, RuleRefused, policy
 from blackwall.agentpolicy.conduct import Seen, internal, over_limit
-from blackwall.agentpolicy.facts import _engine, _fact, _url_target
+from blackwall.agentpolicy.facts import _engine, _fact, _url_target, account_change
 from blackwall.agentpolicy.masking import _url_summary
 from blackwall.agentpolicy.runs import _lock, current, get_run, note
 from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS, _Extras
@@ -113,16 +114,36 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
     return None
 
 
-def _gets(urls: list[str]) -> list[dict]:
+def _gets(urls: list[str], loan: Optional[Loan] = None) -> list[dict]:
     seen = Seen()
-    return [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
+    facts = [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
+    if loan is not None:
+        extras = _Extras("crawler", None, plugins_run=False, loan=loan)
+        for f in facts:
+            extras.judge(f)["adds"] = extras.notes(f["raw"][0], ())
+    return facts
 
 
-def page_refusal(url: str) -> Optional[str]:
+def without_account_words(base: str, words: list[str], exts: list[str]) -> tuple[list[str], list[str]]:
+    """(``words``, the ones left out) of a content discovery that goes with a session: it guesses addresses, and must not guess
+    the ones that log the account out, change it or delete something (``logout``, ``delete``), whatever the policy allows."""
+    from blackwall import target
+    excluded = target.exclude_matcher(target.DEFAULT_EXCLUDE)
+    urls = [target.try_url(base, w, e) for w in words for e in exts]
+    costly = {u for u, f in zip(urls, _gets(urls)) if excluded(u) or account_change(f["found"], (), True)}
+    left = [w for w in words if any(target.try_url(base, w, e) in costly for e in exts)]
+    return [w for w in words if w not in set(left)], left
+
+
+NO_WORDS = ("with a session no word is left to try below base_url: each address looks like a logout, a deletion or a change of the "
+            "account. Use another base_url, or leave the session out")
+
+
+def page_refusal(url: str, loan: Optional[Loan] = None) -> Optional[str]:
     """The category for which ``send_request`` would not send this ``GET`` without a human (or not at all; ``out_of_scope``:
     the host was taken out of the scope meanwhile), None when it would. For the pages a crawl finds: the target writes their
     addresses, so a link to ``/fetch?url=http://10.0.0.5/`` must not do what the agent itself may not. A password or code in
-    the URL counts as tried, as for every call."""
+    the URL counts as tried, as for every call. ``loan``: the session it would go with."""
     from blackwall import config
     fact, cur = _gets([url])[0], current.get()
     if not config.host_in_strict_scope(config.bare_host(fact["connect"].rpartition("://")[2])):     # taken out while the crawl runs
@@ -130,7 +151,7 @@ def page_refusal(url: str) -> Optional[str]:
         return OUT_OF_SCOPE
     found, appr = fact["found"], policy()["approval"]
     if found.account or found.unread:
-        _Extras("crawler", None, plugins_run=False).judge(fact)
+        _Extras("crawler", None, plugins_run=False, loan=loan).judge(fact)
     cats = ["unsafe_method"] * fact["unsafe"] + ["password_guess"] * bool(found.unread)
     cats += ["internal_address"] * bool(found.unread or internal([fact])) + ["account_change"] * bool(fact["account"])
     run = get_run(*cur) if cur else None
@@ -149,14 +170,16 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
     """(cost, summary, the requests known now) of an agent crawl / content discovery; RuleRefused if the agent rules refuse
     it. Known are the first page of a crawl and every try of a discovery; the links a crawl finds are judged one by one
     (``page_refusal``)."""
+    sess = {"session_from_flow_id": m.session_from_flow_id} if m.session_from_flow_id is not None else {}
     if tool == "crawl":
         why = crawl_refusal(b)
         if why:
             raise RuleRefused(why)
-        cost = crawl_cost(b)
+        cost, start = crawl_cost(b), str(b.get("start_url") or "").strip()
         return cost, {"start_url": _url_summary(b.get("start_url") or ""), "max_pages": b.get("max_pages"),
                       "max_depth": b.get("max_depth"), "robots": bool(b.get("robots")),
-                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost}, _gets([str(b.get("start_url") or "").strip()])
+                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost} | sess, _gets(
+                          [start], lend(m.session_from_flow_id, False, start) if sess else None)
     import httpx
     from blackwall import target
     try:
@@ -166,11 +189,15 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
     why = discover_refusal(b, words, exts)
     if why:
         raise RuleRefused(why)
-    cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
     from blackwall.web.target_routes import discover_base
     try:
         base = discover_base(b.get("base_url") or "")
     except (httpx.InvalidURL, ValueError) as exc:
         raise BadArgs(f"base_url: {exc}")
+    loan = lend(m.session_from_flow_id, False, base) if sess else None
+    if loan and not (words := without_account_words(base, words, exts)[0]):
+        raise RuleRefused(NO_WORDS)
+    cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
     return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
-                  "words": len(words), "extensions": exts[:10], "max_requests_est": cost}, _gets([target.try_url(base, w, e) for e in exts for w in words])
+                  "words": len(words), "extensions": exts[:10], "max_requests_est": cost} | sess, _gets(
+                      [target.try_url(base, w, e) for e in exts for w in words], loan)

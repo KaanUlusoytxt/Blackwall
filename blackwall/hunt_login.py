@@ -1,18 +1,22 @@
-"""Is an account of a hunt logged in? Asked before the run (``bind``), before cookies that may have ended its session are
-used (``agentpolicy.accounts``), and for whoever wants to know during the run (``check``)."""
+"""Is an account of a hunt logged in? Asked before the run (``bind``), before cookies that may have ended its session are used,
+when answers look logged out (``agentpolicy.accounts``) and once more when the run ends (``last_look``). Only a clear no closes an
+account (``check``): an error, a limit or a page that changed for everybody is no answer."""
 from __future__ import annotations
 
 import json
+import time
 from typing import Optional
 
 from fastapi import HTTPException
 
-from blackwall import active, agentpolicy, authz, config, db, proof
+from blackwall import active, agentpolicy, authz, config, db, project, proof
 from blackwall.agentpolicy.accounts import Account, _pairs
 from blackwall.proof import kinds, planning, replay, retesting
 from blackwall.proof.flows import shared_login
 
 CHECK_TIMEOUT_S = 15.0          # one request of a check
+CONFIRM_S = 3.0                 # before an account is closed the site is asked once more, after so many seconds
+FRESH_S = 60.0                  # at the end of a run an answer of so many seconds ago still holds
 
 
 def bind(key: str, target: str, wanted: list[tuple[str, int]]) -> None:
@@ -59,15 +63,48 @@ def bind(key: str, target: str, wanted: list[tuple[str, int]]) -> None:
         ok, why = _alive(a, start=True)
         if not ok:
             raise ValueError(f"{where}: {why}")
-        a.good = a.rows
+        a.good, a.seen = a.rows, time.time()
 
 
-def check(name: str) -> tuple[Optional[bool], str]:
-    """Is this account of the hunt in progress still logged in? (True / False / None: it cannot be told now, why.) Costs
-    two or three requests of the run, more when its cookies changed: the newest ones that work stay."""
-    a = next(x for x in agentpolicy.accounts.mine() or () if x.name == name)
+def check(a: Account) -> tuple[Optional[bool], str]:
+    """Is this account of the hunt in progress still logged in? (True / False / None: it cannot be told now, why.) Costs one
+    request of the run when it is, more when its cookies changed: the newest ones that work stay. False closes the account."""
     with a.lock:
-        return _try(a, [r for r in (a.doubt, a.rows, a.good) if r is not None])
+        return _check(a)
+
+
+def _check(a: Account) -> tuple[Optional[bool], str]:
+    a.asks, a.asked, sets = a.asks + 1, time.monotonic(), []
+    for rows in (a.doubt, a.rows, a.good):
+        if rows is not None and a.fresh(a.url, rows) not in [a.fresh(a.url, r) for r in sets]:
+            sets.append(rows)
+    try:
+        ok, why = _try(a, sets)
+        if ok is False:
+            time.sleep(CONFIRM_S)
+            ok, why = _try(a, sets[:1])
+    except agentpolicy.BudgetExceeded as exc:
+        ok, why = None, str(exc)
+    a.odd, a.in_a_row, a.asked, a.sure = False, 0, time.monotonic(), ok is True
+    if ok:
+        a.patience *= 2
+    elif ok is False:
+        a.down = time.time(), why
+    return ok, why
+
+
+def _ask(a: Account) -> None:
+    """Its answers look logged out (``Account.due``). Another call may have asked meanwhile."""
+    with project.bound(), a.lock:
+        if a.due():
+            _check(a)
+
+
+def last_look() -> None:
+    """The hunt in progress ends: what its report says about the accounts is to be true now."""
+    for a in agentpolicy.accounts.mine() or ():
+        if not a.down and not (a.sure and time.time() - a.seen < FRESH_S):
+            check(a)
 
 
 def _settle(a: Account) -> None:
@@ -77,36 +114,44 @@ def _settle(a: Account) -> None:
         if a.doubt is None:
             return
         try:
-            _try(a, [a.doubt], a.guest)
+            _try(a, [a.doubt])
         except agentpolicy.BudgetExceeded as exc:
             raise HTTPException(429, str(exc))
 
 
-def _try(a: Account, sets: list[list[dict]], guest: Optional[int] = None) -> tuple[Optional[bool], str]:
+def _try(a: Account, sets: list[list[dict]]) -> tuple[Optional[bool], str]:
     """``_alive`` with each of these cookie sets until one works; none does: the account has what it had, without the
     ones in doubt."""
-    before, ok, why = (a.rows, a.doubt), None, ""
+    before, ok, why, looked = (a.rows, a.doubt), None, "", (a.odd, a.in_a_row)
     try:
-        for n, rows in enumerate(sets):
-            if any(rows is r for r in sets[:n]):
-                continue
+        for rows in sets:
             a.adopt(rows)
-            ok, why = _alive(a, guest=guest)
+            ok, why = _alive(a)
             if ok:
-                a.good, a.rolls = a.rows, a.rolls or rows is before[1]
+                a.good, a.rolls, a.seen = a.rows, a.rolls or rows is before[1], time.time()
             if ok is not False:
                 break
         return ok, why
     finally:
+        a.odd, a.in_a_row = looked          # (answers to a question are no new reason to ask)
         if not ok:
             a.rows, a.doubt = before[0], before[1] if ok is None else None
 
 
-def _alive(a: Account, start: bool = False, guest: Optional[int] = None) -> tuple[Optional[bool], str]:
+def _place(d: dict) -> str:
+    """Where a redirect leads to, without the query (``next=``, ``state=``)."""
+    return next((v for k, v in _pairs(d["resp_headers"]) if k.lower() == "location"), "").partition("?")[0]
+
+
+def _same(a: dict, b: dict) -> bool:
+    return a["status_code"] == b["status_code"] and _place(a) == _place(b) and kinds._same_answer(a, b)
+
+
+def _alive(a: Account, start: bool = False) -> tuple[Optional[bool], str]:
     """Is the session of ``a`` logged in? Its request is sent with the session and without one: the two answers must be
-    different pages by the proofs' comparison, which looks past tokens and numbers that change. ``start``: the page must
-    still be the recorded one (later the run itself may have changed it). ``guest``: the flow of an earlier answer without
-    a session, used again when it is there. Returns (True / False / None: not known, the reason)."""
+    different pages by the proofs' comparison, which looks past tokens and numbers that change. ``start``: the page must still be
+    the recorded one. Later one request is enough: the answer is the page of before (the run itself may have changed a part of it),
+    or what a visitor got at the start, or neither. Returns (True / False / None: not known, the reason)."""
     from blackwall.web import app as eng
     count = 0
 
@@ -126,34 +171,32 @@ def _alive(a: Account, start: bool = False, guest: Optional[int] = None) -> tupl
         if why := replay._failed(logged_in):
             return None, f"the page could not be read ({why}), so the session could not be checked. Try again"
         status, page = logged_in["status_code"], seen(logged_in)
-        if authz.session_stale(page) or authz.login_page_now(page, seen(a.page)):
-            return False, f"the site no longer accepts this session (it answered {status} or its login page). {again}"
+        if (start or status != 403) and authz.session_stale(page) or authz.login_page_now(page, seen(a.page)):     # (403: a block, too)
+            return False, f"the site no longer accepts this session (it answered {status} or its login page)" + (f". {again}" if start else "")
+        if not start and a.away and _same(logged_in, a.away):
+            return False, f"its page is answered as for a visitor who is not logged in ({status})"
         if status == 429 or status >= 500:
             return None, f"the site answered {status}, so the session could not be checked. Try again later"
         if not 200 <= status < 300:
-            return False, f"the request is answered with {status} and not with a page, which says nothing about the session. {advice}"
+            return False if start else None, (f"the request is answered with {status} and not with a page, which says nothing about the "
+                                              f"session. {advice}")
+        if not start and not _as_before(a, logged_in):
+            return None, "its page is another one than before, so it is not clear whether the session still works"
         if start and 200 <= (a.page["status_code"] or 0) < 300 and replay._body(a.page) and replay._known_text(
                 replay._words(replay._body(a.page), []), [replay._words(replay._body(logged_in), [])]) < 0.5:
             return None, ("the page is no longer the one in History, so it is not clear that the session still works. Open the page "
                           "again and choose that new request")
-        conn = db.connect()
-        try:
-            other = db.get_flow(conn, guest) if guest else None
-        finally:
-            conn.close()
-        if other is None:
-            other = answer(retesting._as_guest(a.row))
-            a.guest = other.get("id")
-        if replay._failed(other) or other["status_code"] == 429 or other["status_code"] >= 500:
-            a.guest = None
-            return None, "the same page without the session could not be read, so the session could not be checked. Try again"
-        if kinds._same_answer(logged_in, other):
-            return False, ("the site gives the same page without the session, so it is not clear that the session works. " + advice)
+        if start:
+            a.away = other = answer(retesting._as_guest(a.row))
+            if replay._failed(other) or other["status_code"] == 429 or other["status_code"] >= 500:
+                return None, "the same page without the session could not be read, so the session could not be checked. Try again"
+            if kinds._same_answer(logged_in, other):
+                return False, ("the site gives the same page without the session, so it is not clear that the session works. " + advice)
         rows, kind = agentpolicy.accounts.given(a, a.rows, a.url, logged_in["resp_headers"])
         if kind in ("login", "cookie"):         # (the account's own page brought them)
             a.adopt(rows)
             a.rolls = a.rolls or kind == "login"
-        if other["status_code"] // 100 == 2 and not guest and not kinds._same_answer(logged_in, answer(
+        if start and a.away["status_code"] // 100 == 2 and not kinds._same_answer(logged_in, answer(
                 {**a.row, "req_headers": json.dumps(a.renewed(a.url, a.headers))})):
             return None, f"the page is another one each time, so it says nothing about the session. {advice}"
         a.page = logged_in
@@ -164,4 +207,14 @@ def _alive(a: Account, start: bool = False, guest: Optional[int] = None) -> tupl
         agentpolicy.audit_extra("session_check", a.name, count, kind="session")
 
 
-agentpolicy.accounts.set_settle(_settle)
+def _as_before(a: Account, now: dict) -> bool:
+    """Is this answer the page that showed the account before? It must hold half of what a visitor did not get, and be nearer to
+    that page than to the visitor's."""
+    was, body, away = replay._body(a.page), replay._body(now), replay._body(a.away or {})
+    words, for_all = replay._words(was, []), {c for c, _ in replay._words(away, []).text}
+    own = words._replace(text=[x for x in words.text if x[0] not in for_all])
+    return replay._known_text(own, [replay._words(body, [])]) >= 0.5 and (
+        not a.away or replay._page_similarity(was, body) > replay._page_similarity(away, body))
+
+
+agentpolicy.accounts.set_login(_settle, _ask)

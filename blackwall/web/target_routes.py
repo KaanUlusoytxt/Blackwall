@@ -102,6 +102,7 @@ class CrawlIn(BaseModel):
     login_url: Optional[str] = None
     username: str = ""
     password: str = ""
+    session_from_flow_id: Optional[int] = None      # a hunt: crawl with this session (agentpolicy.accounts)
 
 
 class DiscoverIn(BaseModel):
@@ -115,6 +116,7 @@ class DiscoverIn(BaseModel):
     timeout: float = 15.0
     verify_tls: bool = False
     robots: bool = True                   # fetch robots.txt and probe the paths it lists
+    session_from_flow_id: Optional[int] = None      # a hunt: search with this session (agentpolicy.accounts)
 
 
 def _new_job(kind: str, **fields) -> str:
@@ -162,6 +164,7 @@ async def api_crawl(c: CrawlIn):
         if why:
             raise HTTPException(400, why)
         exclude = agentpolicy.agent_crawl_exclude(c.exclude)     # the default exclusion always applies
+    loan = agentpolicy.accounts.lend(c.session_from_flow_id, to=str(u)) if c.session_from_flow_id is not None else None
     if c.js:
         return _start_js_crawl(c, u)
     job_id = _new_job(
@@ -169,7 +172,7 @@ async def api_crawl(c: CrawlIn):
         max_depth=max(0, min(c.max_depth, 20)), concurrency=max(1, min(c.concurrency, 20)),
         delay_ms=max(0, c.delay_ms), timeout=c.timeout, verify_tls=c.verify_tls, exclude=exclude,
         robots=c.robots, fetch_resources=c.fetch_resources, submit_get_forms=c.submit_get_forms,
-        pages=[], queued=0, skipped=0)
+        pages=[], queued=0, skipped=0, _loan=loan)
     job = TARGET_JOBS[job_id]
     if agent:
         job["agent"] = True
@@ -214,8 +217,11 @@ async def api_discover(d: DiscoverIn):
         words, exts = _discover_words(d)
     except ValueError as exc:
         raise HTTPException(400, str(exc))
+    agent, loan, left = bool(netguard.agent_ctx.get()), None, []
+    if d.session_from_flow_id is not None:
+        loan = agentpolicy.accounts.lend(d.session_from_flow_id, to=base)
+        words, left = agentpolicy.discovery.without_account_words(base, words, exts)
     total = len(words) * len(exts)
-    agent = bool(netguard.agent_ctx.get())
     if agent:    # the agent rules (agentpolicy.discover_refusal), again here: built-in lists, no recursion, caps
         why = agentpolicy.discover_refusal(d.model_dump(), words, exts)
         if why:
@@ -228,7 +234,8 @@ async def api_discover(d: DiscoverIn):
     job_id = _new_job(
         "discover", base_url=base, words=words, extensions=exts, recursion=max(0, min(d.recursion, 3)),
         concurrency=max(1, min(d.concurrency, 50)), delay_ms=max(0, d.delay_ms), timeout=d.timeout,
-        verify_tls=d.verify_tls, robots=d.robots, total=total, hits=[], errors=[], baselines={})
+        verify_tls=d.verify_tls, robots=d.robots, total=total, hits=[], errors=[], baselines={}, _loan=loan,
+        **({"words_left_out": left} if left else {}))
     job = TARGET_JOBS[job_id]
     if agent:
         job["agent"] = True
@@ -253,7 +260,7 @@ def api_target_job(job_id: str):
     job = TARGET_JOBS.get(job_id)
     if job is None:
         raise HTTPException(404, "İş bulunamadı")
-    out = {k: v for k, v in job.items() if not k.startswith("_") and k != "words"}
+    out = {k: v for k, v in job.items() if not k.startswith("_") and k != "words"} | (job["_loan"].says if job.get("_loan") else {})
     if job["kind"] == "discover":
         out["errors"] = job["errors"][-20:]
         out["error_count"] = len(job["errors"])

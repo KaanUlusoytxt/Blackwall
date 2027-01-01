@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import re
@@ -58,6 +59,7 @@ class IntruderStart(BaseModel):
     # refuse a request whose request line is an absolute URL of another host than ``host`` (the MCP server sets it: its
     # allow-list judged ``host``, and an absolute URL in the request line wins over it)
     stay_on_host: bool = False
+    session_from_flow_id: Optional[int] = None      # a hunt: every request takes this session along (agentpolicy.accounts)
 
 
 INTRUDER_HISTORY_BATCH = 100   # flows per History write (one transaction)
@@ -377,7 +379,7 @@ async def _attack(job_id: str) -> None:
                 if job["state"] == "cancelled":
                     return
                 concrete = _concrete(segments, values, in_body)
-                grep_terms = job["grep_terms"]
+                grep_terms, loan = job["grep_terms"], job["loan"]
                 result: dict[str, Any] = {
                     "index": index,
                     "payloads": values,
@@ -443,14 +445,21 @@ async def _attack(job_id: str) -> None:
                     url = _intruder_url(job["scheme"], job["host"], job["port"], headers, path)
                     if job["stay_on_host"] and not _same_host(url, job["host"]):
                         raise PermissionError(OTHER_HOST_WHY)
-                    resp, _req, sent_raw, notes = await session.send_async(
-                        client, tool="intruder", method=method, url=url, headers=headers,
-                        body=body, follow_redirects=job["follow_redirects"],
-                        verify_tls=job["verify_tls"], jar=job["use_jar"],
-                        should_send=lambda: job["state"] != "cancelled",
-                        payload_cookies=_payload_cookies(
-                            segments, values, index * len(values) // len(cases) if job["attack"] == "sniper" else None),
-                    )
+                    async with loan.turn(job["concurrency"] == 1) if loan else contextlib.nullcontext():
+                        if loan:
+                            headers = await loan.put_on(url, headers)
+                        resp, _req, sent_raw, notes = await session.send_async(
+                            client, tool="intruder", method=method, url=url, headers=headers,
+                            body=body, follow_redirects=job["follow_redirects"],
+                            verify_tls=job["verify_tls"], jar=job["use_jar"],
+                            should_send=lambda: job["state"] != "cancelled",
+                            payload_cookies=_payload_cookies(
+                                segments, values, index * len(values) // len(cases) if job["attack"] == "sniper" else None),
+                        )
+                    if loan:
+                        sent_raw = concrete             # (the view of the result does not need the session's values)
+                        if why := await loan.over():
+                            job["stopped"], job["state"] = why, "cancelled"
                     if resp.extensions.get("bw_stream_note"):       # e.g. only part of the body was read
                         notes = [*notes, resp.extensions["bw_stream_note"]]
                     if notes:
@@ -503,6 +512,9 @@ async def _attack(job_id: str) -> None:
                             await flush_history()
                 except httpsend.SendCancelled:      # cancelled while it waited for its rate-limit slot
                     sent = False
+                except agentpolicy.accounts.SessionEnded as exc:        # found out by another request of the run
+                    sent = False
+                    job["stopped"], job["state"] = job["stopped"] or str(exc), "cancelled"
                 except asyncio.CancelledError:      # the project is being changed (project_routes): no row for it
                     sent = False
                     raise
@@ -665,6 +677,7 @@ async def api_intruder_start(cfg: IntruderStart):
         # may sit in the Host header); a template whose Host lines hold no payload position is judged here first
         hostguard.permit(cfg.allow_foreign_host)
         _intruder_template_names(cfg, segments, defaults)
+    loan = agentpolicy.accounts.lend(cfg.session_from_flow_id) if cfg.session_from_flow_id is not None else None
     allow_unsafe, allow_internal = True, None           # None: any; else the internal addresses the call was judged with
     allow_account, adds_session = None, False           # ... and what it does to the account of its session
     if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
@@ -675,7 +688,7 @@ async def api_intruder_start(cfg: IntruderStart):
                 allow_internal = {*agentpolicy.internal(facts), None, *(f["found"].unread for f in facts)}
             if recursive and agentpolicy.policy()["approval"]["account_change"] != "allow":
                 allow_account = {what for f in facts for what in f["account"]}
-                adds_session = agentpolicy._Extras("intruder", cfg.use_jar).session(facts[0]["raw"][0])
+                adds_session = agentpolicy._Extras("intruder", cfg.use_jar, loan=loan).session(facts[0]["raw"][0])
         except agentpolicy.BadArgs as exc:
             raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
@@ -709,6 +722,7 @@ async def api_intruder_start(cfg: IntruderStart):
         "max_redirects": netguard.max_redirects(),
         "http2": cfg.http2,
         "use_jar": cfg.use_jar,
+        "loan": loan,
         "save_history": True if netguard.agent_ctx.get() else cfg.save_history,   # an agent cannot hide its traffic
         "total": len(cases),
         "done": 0,             # rows: answered, failed or refused
@@ -740,6 +754,7 @@ def api_intruder_status(job_id: str):
         "grep_terms": job["grep_terms"],
         "extract": job["extract"],
         "stopped": job["stopped"],
+        **(job["loan"].says if job.get("loan") else {}),
         "results": job["results"],
     }
 
