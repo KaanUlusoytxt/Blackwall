@@ -31,7 +31,7 @@ from urllib.parse import quote, unquote, urljoin, urlsplit
 from blackwall.agentpolicy.base import RuleRefused
 from blackwall.agentpolicy.runs import _lock, current, owner_key
 
-MAX_ACCOUNTS = 2
+MAX_ACCOUNTS = 3                # two users and the third login that an access proof asks (``replay_marker``)
 NAME = re.compile(r"[A-Za-z0-9_-]{1,20}")
 MAX_COOKIES = 300               # a site can make up a new name in every answer
 HIDDEN = "«hidden»"             # a session of the user's that this run may not use
@@ -196,8 +196,9 @@ class Account:
         self.odd_at = 0.0                           # when an answer last looked so
         self.down: Optional[tuple[float, str]] = None       # since when it is logged out, and how that was seen
         self.shows = set[str]()                     # the words that tell its page from a visitor's, when they are only a small part of it
-        # words of its page that the other account of the run did not get there, and words that only that one got (``hunt_login``)
-        self.own, self.theirs = set[str](), set[str]()
+        # words of its page that no other account of the run got there, and the words that only each of those got (``hunt_login``)
+        self.own: Optional[set[str]] = None
+        self.theirs: list[set[str]] = []
         self.values, self.room = Values(), MAX_FORMS
         for n, v in recorded:
             self._look_for(v, n)

@@ -240,14 +240,20 @@ def pytest_collection_modifyitems(items):
 
 @pytest.fixture(scope="module", autouse=True)
 def _module_leaves_no_state():
-    """A module's config changes (scope!) and minted agent tokens end with it, so any subset of the test files
-    passes in any order (the suite can be split and run in parallel)."""
-    from blackwall import config, security
+    """A module's config changes (scope!), minted agent tokens and findings (a token may have 100) end with it, so any
+    subset of the test files passes in any order (the suite can be split and run in parallel)."""
+    from blackwall import config, db, security
     before = dict(config.load())
     yield
     config.save(before)
     for t in security.list_minted():
         security.revoke_minted(t["id"])
+    conn = db.connect()
+    try:
+        conn.execute("DELETE FROM agent_findings")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def patch_agent_routes_proof(monkeypatch, **names):

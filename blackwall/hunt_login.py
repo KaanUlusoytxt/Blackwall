@@ -3,6 +3,7 @@ when answers look logged out (``agentpolicy.accounts``) and once more when the r
 account (``check``): an error, a limit or a page that changed for everybody is no answer."""
 from __future__ import annotations
 
+import itertools
 import json
 import re
 import time
@@ -66,8 +67,8 @@ def bind(key: str, target: str, wanted: list[tuple[str, int]]) -> None:
         if not ok:
             raise ValueError(f"{where}: {why}")
         a.good, a.seen = a.rows, time.time()
-    if len(accounts) == 2:
-        _two_users(*accounts)
+    for a, b in itertools.combinations(accounts, 2):
+        _two_users(a, b)
 
 
 _WORD = re.compile(r"[\w.@+-]+")
@@ -94,7 +95,9 @@ def _two_users(a: Account, b: Account) -> None:
             continue
         recorded, now, got = _words(x.recorded_page), _words(x.page), _words(d)
         own, theirs = recorded & now - got, got - recorded - now
-        x.own, x.theirs = ({w for w in s if re.search(r"[^\W\d_]{3}", w)} for s in (own, theirs))
+        mine, other = ({w for w in s if re.search(r"[^\W\d_]{3}", w)} for s in (own, theirs))
+        x.own = mine if x.own is None else x.own & mine
+        x.theirs.append(other)
         alike.append(not own)
     if alike == [True, True]:
         raise ValueError(f"sessions {a.name} and {b.name} (requests {a.flow_id} and {b.flow_id}) are shown the same pages, so they are the "
@@ -217,7 +220,7 @@ def _alive(a: Account, start: bool = False) -> tuple[Optional[bool], str]:
     the site only answers that with an error, or when no name says which value is the login): the two answers must be different pages by the proofs' comparison, which looks past
     tokens and numbers that change. ``start``: the page must still be the recorded one. Later one request is enough: the answer is
     the page of before (the run itself may have changed a part of it), or what the broken session got at the start, or the page of
-    the other account, or neither. Returns (True / False / None: not known, the reason)."""
+    another account, or neither. Returns (True / False / None: not known, the reason)."""
     count = 0
 
     def answer(headers: list) -> dict:
@@ -255,8 +258,8 @@ def _alive(a: Account, start: bool = False) -> tuple[Optional[bool], str]:
         if not 200 <= status < 300:
             return False if start else None, (f"the request is answered with {status} and not with a page, which says nothing about the "
                                               f"session. {advice}")
-        if not start and a.own and a.theirs and a.theirs <= (words := _words(logged_in)) and not a.own & words:
-            return False, "its page is now the one of the other account"
+        if not start and a.own and not a.own & (words := _words(logged_in)) and any(t and t <= words for t in a.theirs):
+            return False, "its page is now the one of another account"
         if not start and not said >= len(a.shows) > 0 and not _as_before(a, logged_in):
             return None, "its page is another one than before, so it is not clear whether the session still works"
         if start and 200 <= (a.page["status_code"] or 0) < 300 and replay._body(a.page) and replay._known_text(

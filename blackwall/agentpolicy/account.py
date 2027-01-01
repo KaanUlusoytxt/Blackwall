@@ -58,7 +58,7 @@ _LONG = re.compile("|".join(f"(?P<{word}>{spelled})" for word, spelled in {
 # Only as a word of its own
 _SHORT = {w: word for word, spelled in {
     "password": "pw pwd pass senha parola sifre", "email": "mail eposta", "phone": "tel telefon mobile cell", "twofactor": "mfa tfa totp",
-    "me": "me myself self viewer", "user": "uid", "member": "member members", "session": "oturum oturumu", "account": "hesap hesabi hesabimi",
+    "me": "me myself self viewer", "user": "uid", "member": "member members", "session": "oturum oturumu", "account": "hesap hesabi hesabim hesabimi",
     "logout": "cikis", "delete": "lock sil kapat", "kill": "kill end expire clear", "change": "set degistir guncelle", "save": "save", "create": "add insert",
     "register": "join", "new": "yeni",
 }.items() for w in spelled.split()}
@@ -76,10 +76,11 @@ _TAIL = frozenset("confirm confirmation confirmed submit process perform do now 
 _DATA = frozenset("form info information details data".split())
 _QUIET = _SKIP | _TAIL | _DATA                  # at the end of a path
 _FILL = _QUIET | frozenset("your own the this current action ajax asp aspx jsp html htm json xml cgi cfm py pl permanent id by pk from to for or and "
-                                  "yap global".split())
+                                  "yap global mutation default jspa browser".split())
 _WEAK = _DATA | frozenset("request other active device devices".split())             # only beside a noun: delete-request is any request
 _NOT_NOW = frozenset("auto no not before after on about without idle how b".split())
 _MANY = re.compile(r"(?i)(?:users|accounts|profiles|members)")
+_VERSION = re.compile(r"(?i)v\d{1,2}")          # /users/v1/carlos
 _ITEM = re.compile(r"\d+|(?i:[0-9a-f]{8}-[0-9a-f-]{27})|(?=\D*\d)[\w\-=.]{12,}|[{:$<].*")
 _STATIC = re.compile(r"(?i)\.(?:css|m?js|map|png|jpe?g|gif|svg|ico|webp|avif|woff2?|ttf|eot|mp[34]|webm|pdf|txt|md)$")
 _READING = frozenset("docs doc help faq faqs kb guide guides article articles news learn academy static assets tags search".split())
@@ -168,27 +169,36 @@ def _look(parts: list[str], whole: bool = False) -> Optional[_Said]:
 
 
 # -- fields ------------------------------------------------------------------------------------------
-_ACTION = frozenset("action _action act op operation operationname cmd command do task func function method intent submit btn button a".split())
-_PLACE = frozenset("page route controller module mod option r c m p".split())
+_ACTION = frozenset("action _action act mode op operation operationname cmd command do task func function method intent submit btn button a".split())
+_PLACE = frozenset("page route rest_route controller module mod option r c m p".split())
 _OLD = frozenset("old current cur existing previous present eski".split())
 _AGAIN = frozenset("confirm confirmation confirmed conf repeat retype reenter again tekrar c verify verification re match".split())
+_ALONE = frozenset("new old current cur eski confirm confirmation conf repeat retype reenter again tekrar verify".split())
 _NEWER = frozenset("new recovery backup secondary alternate alternative rescue".split())
-_PLAIN = frozenset("user account me login my primary main form txt input field the id".split())
+_PLAIN = frozenset("user account me login my primary main plain form txt input field the id".split())
 _SWITCH = frozenset("enable enabled disabled active status required is use user account method state on off auth authentication".split())
-_CREDENTIAL = re.compile(r"(?i)(?:access|auth|session)[_-]?token|api[_-]?key|(?:php|j)?sess(?:ion)?_?id")
+_THING = frozenset("name key file filename path item slug".split())
+_CREDENTIAL = re.compile(r"(?i)(?:access|auth|session|refresh|id)[_-]?token|api[_-]?key|(?:php|j)?sess(?:ion)?_?id")
 _NO = frozenset({"", "0", "false", "no", "off", "null", "none", "disabled", "disable"})
 _YES = frozenset({"1", "true", "yes", "on", "enabled", "enable"})
 _GONE = frozenset("disabled inactive deleted closed deactivated suspended locked".split())
 
 
+def _own(name: str) -> str:
+    """The field's own name: ``email`` of ``user[email][0]``; ``plainPassword`` of ``form[plainPassword][first]``, which is sent twice."""
+    parts = [p for p in re.split(r"[\[\]]", name) if not INNER_KEY_RE.fullmatch(p)]
+    if len(parts) > 1 and parts[-1] in ("first", "second"):
+        parts.pop()
+    return next((p for p in reversed(re.split(r"[.$:]", parts[-1])) if p and not p.isdigit()), "") if parts else ""
+
+
 @lru_cache(maxsize=4096)
 def _field(name: str) -> tuple[str, ...]:
     """What a field of this name can say; see ``signals``."""
-    parts = [p for p in re.split(r"[\[\]]", name) if not INNER_KEY_RE.fullmatch(p)]
-    own = next((p for p in reversed(re.split(r"[.$:]", parts[-1])) if p and not p.isdigit()), "") if parts else ""
+    own = _own(name)
     low, words = own.lower(), set(_words(own))
-    if low == "_method":
-        return ("via",)
+    if low in ("_method", "title"):
+        return ("via",) if low == "_method" else ("title",)
     if low in _ACTION or low in _PLACE:
         return ("do",) if low in _ACTION else ("at",)
     out = []
@@ -197,7 +207,7 @@ def _field(name: str) -> tuple[str, ...]:
         out = ["new"] if "new" in words else ["old"] if rest & _OLD else ["confirm"] if rest & _AGAIN or low[-1] == "2" else \
             ["pass"] if "password" in words and {w.rstrip("0123456789") for w in rest} <= _PLAIN | {""} else []
     for noun in ("email", "phone"):
-        if noun in words and not words & (_OLD | _AGAIN):
+        if noun in words:
             rest = words - {noun}
             out += ["new" + noun] if rest & _NEWER else [noun] if rest <= _PLAIN else []
     if words & {"twofactor", "otp"} and words - {"twofactor", "otp"} <= _SWITCH and low not in ("otp", "totp"):
@@ -206,7 +216,7 @@ def _field(name: str) -> tuple[str, ...]:
         out.append("who")
     if words & {"username", "user", "account"} and words <= {"username", "user", "account", "id"}:
         out.append("whom")
-    elif words & {"id", "ids", "uuid"}:
+    elif words & {"id", "ids", "uuid"} or words and words <= _THING:
         out.append("thing")
     if low == "new":
         out.append("fresh")
@@ -217,11 +227,20 @@ def _field(name: str) -> tuple[str, ...]:
     plain = re.sub(r"[^a-z]", "", low)
     if plain.removeprefix("is").removeprefix("account") in ("active", "status", "state") or plain.removeprefix("is") in _GONE:
         out.append("off")
-    elif plain.removeprefix("is") == "enabled":
+    elif plain.removeprefix("is") in ("enabled", "enable"):
         out.append("unset")
     if _CREDENTIAL.fullmatch(own):
         out.append("cred")
     return tuple(out)
+
+
+def holds_password(name: str) -> bool:
+    """In a request that sets a password: is the field of this name one, old or new? There ``new``, ``repeat`` and
+    ``confirm`` are; anywhere else they can be all kinds of things."""
+    if len(name) > MAX_NAME:
+        return False
+    words = {w.rstrip("0123456789") for w in _words(_own(name))}
+    return bool(words) and words <= _ALONE or not {"new", "old", "confirm", "pass"}.isdisjoint(_field(name))
 
 
 def switch(name: str) -> bool:
@@ -229,6 +248,7 @@ def switch(name: str) -> bool:
     return 0 < len(name) <= MAX_NAME and not {"2fa", "off", "unset", "name"}.isdisjoint(_field(name))
 
 
+_CALLED_BY = ("soapaction", "x-amz-target")
 _MUTATION = re.compile(r"(?i)\bmutation\b[\s,]*+\w*+[\s,]*+[({@]")
 _CALLED = re.compile(r"(?<![\w$@.])[A-Za-z_]\w{2,63}+(?![\s,]*+[:)=!])")
 _INLINE = re.compile(r"(?<![\w$])(\w{1,64}+)\s{0,8}:\s{0,8}(\$\w|(?:true|false)\b)")
@@ -237,14 +257,15 @@ _INLINE = re.compile(r"(?<![\w$])(\w{1,64}+)\s{0,8}:\s{0,8}(\$\w|(?:true|false)\
 def _said(text: str) -> str:
     """An action in one spelling: ``User/Delete-Account`` -> ``user/delete_account``; "?" for one that says nothing known."""
     parts = [p for p in text.split("/") if p]
-    return "/".join("_".join(_words(p)) for p in parts) if parts and _phrase(parts[-1]) else "?"
+    known = parts and (_phrase(parts[-1]) or len(parts) > 1 and _ITEM.fullmatch(parts[-1]) and _phrase(parts[-2]))      # (/wp/v2/users/5)
+    return "/".join("_".join(_words(p)) for p in parts) if known else "?"
 
 
 def signals(fields: Iterable) -> tuple[str, ...]:
     """What the fields (``conduct.Field``) of a URL or body say, each on its own: ``new`` (a password that is set), ``old``, ``confirm``,
     ``pass``, ``fresh`` (only "new"), ``email``, ``newemail``, ``phone``, ``newphone``, ``2fa``, ``off``, ``unset`` (enabled=false), ``who`` /
     ``whom`` (names a person), ``thing`` (something else, by its id), ``cred`` (a session), ``unread``,
-    ``via:DELETE``, ``do:delete_account``, ``at:account``, ``name:...`` and ``gql:...``."""
+    ``via:DELETE``, ``do:delete_account``, ``at:account``, ``name:...`` (``bare:`` without a value) and ``gql:...``."""
     out: dict[str, None] = {}
     for f in fields:
         value = f.value
@@ -275,11 +296,13 @@ def _read(name: str, value: str) -> list[str]:
                 said = _said(value) if low != "?" else "?"
                 if said != "?" or kind == "at" and len(name) > 1:
                     out.append(f"{kind}:{said}")
+        elif kind == "title":                   # (MediaWiki; else it is a text)
+            out += ["at:" + _said(value[8:])] * low.startswith("special:")
         elif kind == "via":
             out.append("via:" + low.upper()[:10])
         elif kind == "name":
             if low not in _NO or not low:
-                out.append("name:" + "_".join(_words(name)))
+                out.append(("name:" if low else "bare:") + "_".join(_words(name)))
         elif kind == "2fa":
             if low and low in _NO | _YES:
                 out.append(kind)
@@ -290,6 +313,11 @@ def _read(name: str, value: str) -> list[str]:
         elif value:
             out.append(kind)
     return out
+
+
+def called(headers: Iterable[tuple]) -> list[str]:
+    """``do:...`` for the operation that a header names: ``SOAPAction: "http://a/UserService/DeleteAccount"``, ``X-Amz-Target``."""
+    return ["do:" + _said(re.split(r"[/.#:]", str(v).strip("\"' \t")[-MAX_NAME:])[-1]) for k, v in headers or () if str(k).strip().lower() in _CALLED_BY]
 
 
 def carries_session(headers: Iterable[tuple]) -> bool:
@@ -325,9 +353,9 @@ def _verdict(p: _Said, read: bool, deletes: bool, puts: bool, s: dict) -> list[s
     if noun in ("", "token"):
         if (verb == "revoke" or noun and off and not p.item) and not p.lone:
             return [LOGOUT]
-        return [CLOSE] if not noun and verb in ("deactivate", "delete") and "whom" in s and "thing" not in s else []
+        return [CLOSE] if not noun and p.verb in ("deactivate", "delete") and "whom" in s and "thing" not in s else []
     if noun in ("twofactor", "otp"):
-        on = noun == "twofactor" and not read and (bool(verb) or p.around)
+        on = noun == "twofactor" and not read and (bool(verb) or p.around or "unset" in s)
         return [TWO_STEP] if off or on else []
     if noun == "password":
         given = s.keys() & {"new", "confirm", "pass", "fresh"}
@@ -338,7 +366,7 @@ def _verdict(p: _Said, read: bool, deletes: bool, puts: bool, s: dict) -> list[s
     if noun in ("email", "phone"):
         given = s.keys() & {noun, "new" + noun}
         if off or verb == "create":             # (one more address costs nothing)
-            done = off and p.around
+            done = off and (p.around or noun == "phone" and bool(p.verb) and not p.apart and not p.lone and "thing" not in s)
         elif not (verb == "change" or p.around):
             done = False
         else:
@@ -346,7 +374,7 @@ def _verdict(p: _Said, read: bool, deletes: bool, puts: bool, s: dict) -> list[s
         return [EMAIL if noun == "email" else PHONE] if done else []
     if off:
         if noun == "settings":
-            return [CLOSE] if p.apart else []
+            return [CLOSE] if p.apart and "thing" not in s else []
         return [] if p.inner or p.lone and (noun == "member" or verb == "remove" and noun == "user") else [CLOSE]
     return _update(p, read, puts, s) if verb in ("", "change", "save", "reset") and not p.inner else []
 
@@ -363,9 +391,12 @@ def judge(method: str, path: str, said: Iterable[str], overrides: Iterable[str] 
     parts = [p for p in posixpath.normpath("/" + plain).split("/") if p][-12:]
     if read and parts and (_STATIC.search(parts[-1]) or not _READING.isdisjoint(p.lower() for p in parts[:-1])):
         return ()
+    parts = [p[:MAX_NAME + 1] for p in parts if not _VERSION.fullmatch(p)]           # (kept in a cache, so never whole when long)
     places = [x[3:].split("/") for x in s if x[:3] == "at:"]
     acts = [x[3:].split("/") for x in s if x[:3] == "do:"]
-    named = [x.partition(":")[2] for x in s if x[:4] == "gql:" or x[:5] == "name:"]
+    if read and parts and parts[-1].lower() == "login":             # /login?logout says "you are logged out" (Spring)
+        s.pop("bare:logout", None)
+    named = [x.partition(":")[2] for x in s if x[:4] == "gql:" or x[:5] in ("name:", "bare:")]
     if len(places) > 10 or max(len(acts), len(named)) > MAX_ACTS:
         s["unread"] = None
         places, acts, named = places[:10], acts[:MAX_ACTS], named[:MAX_ACTS]

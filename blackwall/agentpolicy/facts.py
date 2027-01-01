@@ -9,7 +9,7 @@ from typing import Optional
 from blackwall import netguard
 from blackwall.agentpolicy.account import UNREAD, carries_session
 from blackwall.agentpolicy.base import BadArgs, clean_text, method_is_unsafe, override_unsafe
-from blackwall.agentpolicy.conduct import Found, hide, inspect
+from blackwall.agentpolicy.conduct import Found, hide, inspect, secrets_of
 from blackwall.agentpolicy.masking import _url_summary, redact
 
 
@@ -75,8 +75,9 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     it carries; ``send_plan._Extras.judge`` adds the session that the engine puts on it."""
     why = list(why)
     found = inspect(method or "", connect, raw, seen) if raw else Found()
+    named = secrets_of(found)
     why += [w for w in (found.changes, found.unread) if w]
-    why += [f"a line of the body is a request of its own for a server that does not read the body: {clean_text(redact(hide(x), 200))}"
+    why += [f"a line of the body is a request of its own for a server that does not read the body: {clean_text(redact(hide(x, named), 200))}"
             for x in found.inside[:5]] + ([f"... and {len(found.inside) - 5} more"] if len(found.inside) > 5 else [])
     framing = []
     for k, v in headers or ():
@@ -89,7 +90,7 @@ def _fact(method: str, line: str, connect: str, body_len: int, headers, why=(), 
     if ov:
         why.append(f"method override header ({clean_text(ov, 60)})")
     m = (method or "").strip()
-    return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(hide(line), 300)), "connect": connect,
+    return {"method": clean_text(m.upper(), 40), "sent_method": clean_text(m, 40), "line": clean_text(redact(hide(line, named), 300)), "connect": connect,
             "body": body_len, "framing": tuple(framing[:4]), "why": tuple(dict.fromkeys(why)),
             "unsafe": method_is_unsafe(m) or bool(why), "raw": raw, "found": found,
             "account": account_change(found, raw[1] if raw else ())}

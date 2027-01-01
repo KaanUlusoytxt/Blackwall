@@ -68,7 +68,7 @@ from blackwall.agentpolicy.runs import (
     _approvals, _ended, MAX_ENDED, MAX_OWNED, set_job_lookup, set_job_canceller, _mark_ended, cancel_jobs,
     _cancel, get_run, reset_run, drop_run, _running_jobs, refund, over, note, take_back,
 )
-from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, concealed, guessable, inspect, internal, over_limit
+from blackwall.agentpolicy.conduct import GUESS_WINDOW_S, concealed, guessable, inspect, internal, over_limit, secrets_of
 from blackwall.agentpolicy.facts import (
     _engine, _json, _int, _read_model, _FRAMING, _fact, _as_sent, _split_breaks, _fact_from_text, _full_url, _connect, _url_target, account_change, _MAX_SAFE_GROUPS,
     _MAX_UNSAFE_GROUPS, _render, _hops,

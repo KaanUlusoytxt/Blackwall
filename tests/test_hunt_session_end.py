@@ -331,6 +331,23 @@ def test_an_order_of_b_read_with_a_is_proven_in_a_whole_run(lab, hunt_here, ends
     _forget_findings()
 
 
+def test_a_third_account_proves_it_where_nobody_can_register(lab, hunt_here):  # noqa: F811
+    pytest.importorskip("claude_agent_sdk")
+    import idor_agent
+    _shop(lab.site)
+    carol = "ca.99aa88bb77cc66dd"
+    lab.site.who[carol] = "carol"
+    del lab.site.pages["/register"]
+    a, b, c = lab.user(sid=ALICE), lab.user(sid=BOB), lab.user(sid=carol)
+    rc, out, err = hunt_here(lambda argv: idor_agent.run(argv, lambda options: mcp_server),
+                             *(x for n, f in zip("ABC", (a, b, c)) for x in ("--session", f"{n}={f}")))
+    assert rc == 0, err
+    result = json.loads((out / "work" / "result.json").read_text())
+    assert result["findings_proven"] == 1 and [(s["name"], s["state"]) for s in result["sessions"]] == [(n, "logged in") for n in "ABC"], result
+    assert not any(v.encode() in f.read_bytes() for f in out.rglob("*") if f.is_file() for v in (ALICE, BOB, carol))
+    _forget_findings()
+
+
 @cage_only
 def test_the_same_run_in_a_real_cage(env, tmp_path, monkeypatch):  # noqa: F811
     pytest.importorskip("claude_agent_sdk")

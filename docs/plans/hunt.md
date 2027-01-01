@@ -32,7 +32,7 @@ a file a human (or step 5) can check.
     evidence, confidence, optional proof); the engine decides `candidate` or `proven` (see `proof.md`).
 - **Approvals**: hunt uses the engine's policy as is. `ask` items stay pending for a human; the
   agent sees the reason (fixed on `fix/mcp-error-text`: refusal text now reaches the model).
-- **Sessions** (`--session NAME=FLOW`, at most two): bound to the run's token by the engine when it is minted, like the goal
+- **Sessions** (`--session NAME=FLOW`, at most three): bound to the run's token by the engine when it is minted, like the goal
   (`blackwall/agentpolicy/accounts.py`). The cage gets names and flow numbers; the engine checks that each is logged in,
   adds the headers, follows renewed cookies and refuses every other session of the user's. When answers look logged out it asks
   (`blackwall/hunt_login.py`), and closes the account for the rest of the run only on a clear no; it never logs in. With accounts

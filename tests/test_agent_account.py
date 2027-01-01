@@ -6,7 +6,9 @@ import base64
 import json
 import re
 import time
+import tracemalloc
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -14,6 +16,7 @@ import blackwall
 from blackwall import agentpolicy, browser, config, db, hunt
 from blackwall.agentpolicy import account, conduct
 from blackwall.agentpolicy.account import CLOSE, EMAIL, LOGOUT, PASSWORD, PHONE, TWO_STEP
+from blackwall.proof import store
 from test_agent_conduct import _finished
 from test_agent_policy import _audit, _set_policy, scope  # noqa: F401
 from test_browse_page import HTML, site  # noqa: F401
@@ -46,6 +49,7 @@ ASKS = {
         "DELETE /api/session", "DELETE /api/sessions/7", "DELETE /profile/active_sessions/7", "DELETE /sessions", "POST /account/sessions/revoke", "POST /sessions/destroy", "POST /oauth/revoke token=abc",
         "POST /ajax action=logout", 'POST /graphql {"query":"mutation { logout }"}', 'POST /graphql {"operationName":"SignOut","extensions":{}}',
         'POST /rpc {"method":"user.logout","params":[]}', "GET /logout.do", "POST /users/5/logout", "POST /connect/endsession", "POST /j_spring_security_logout", "GET /dologout.php", "POST /auth/token/revoke", "DELETE /oauth/token", "GET /signoff",
+        "GET /ucp.php?mode=logout", "GET /secure/Logout!default.jspa", "GET /index.php?title=Special:UserLogout", "DELETE /user/other-browser-sessions", 'POST /graphql {"operationName":"LogoutMutation","id":"h"}', "GET /login.php?logout", "GET /login?logout=1",
     ],
     PASSWORD: [
         "POST /account/password current_password=a&new_password=b&confirm_password=b", "POST /change-password password=b", "POST /my-account/change-password new-password-1=b&new-password-2=b",
@@ -57,6 +61,7 @@ ASKS = {
         'POST /rest/user/change-password {"current":"a","new":"b","repeat":"b"}', "POST /sifre-degistir yeni=b", "GET /rest/user/change-password?current=a&new=b&repeat=b", "POST /x passwd1=b&passwd2=b", "POST /wp-login.php?action=resetpass pass1=b&pass2=b&rp_key=t", "POST /hesabim/sifre eski=a&yeni_sifre=b", "PUT /password current_password=a&password=b&password_confirmation=b",
         "POST /my-account/edit-account/ account_email=a@app.test&password_current=a&password_1=b&password_2=b", "POST /accounts/password_change/ old_password=a&new_password1=b&new_password2=b",
         "POST /forgot-password?temp-token=t username=a&new-password-1=b&new-password-2=b",
+        "POST /?rest_route=/wp/v2/users/me password=b", "POST /?rest_route=/wp/v2/users/5 password=b", "POST /account/edit user[plainPassword][first]=b&user[plainPassword][second]=b", "POST /x old_password=a&password=b",
     ],
     EMAIL: [
         "POST /my-account/change-email email=b@app.test", "POST /account/email email=b@app.test", "POST /x new_email=b@app.test", "PUT /api/account/email {\"email\":\"b@app.test\"}",
@@ -65,15 +70,17 @@ ASKS = {
         'POST /graphql {"query":"mutation { changeEmail(email: \\"b@app.test\\") { id } }"}', 'POST /graphql {"query":"mutation($e:String!){updateProfile(email:$e){id}}","variables":{"e":"b@app.test"}}',
         "POST /account recovery_email=b@app.test", "PUT /user/profile-information name=a&email=b@app.test", "POST /account/details email=b@app.test", "POST /wp-admin/profile.php action=update&email=b@app.test&pass1=",
         "POST /updateUserInfo email=b@app.test", "PUT /users user[email]=b@app.test&user[current_password]=a",
+        'PUT /users/v1/carlos/email {"email":"b@app.test"}',
     ],
     PHONE: [
         "POST /account/phone phone=5550100", "POST /change-phone phone_number=5550100", 'PATCH /api/me {"phoneNumber":"5550100"}', "POST /profile name=a&mobile=5550100",
-        "DELETE /account/phone", "POST /x new_phone=5550100", 'PUT /api/v1/users/5 {"name":"a","phone":"5550100"}',
+        "DELETE /account/phone", "POST /x new_phone=5550100", 'PUT /api/v1/users/5 {"name":"a","phone":"5550100"}', "POST /Manage/RemovePhoneNumber x=1",
     ],
     TWO_STEP: [
         "POST /account/2fa/disable", "GET /2fa/disable", "DELETE /api/me/mfa", "POST /settings/two-factor enabled=0", "POST /disable-2fa", 'PATCH /api/me {"two_factor_enabled":false}',
         'POST /settings {"mfa":false}', "POST /account/two_factor_authentication/disable", "POST /security/totp/remove", 'POST /graphql {"query":"mutation { disableTwoFactor { ok } }"}',
         "POST /account/mfa/setup code=123456", "POST /user/recovery-codes/regenerate", "DELETE /user/two-factor-authentication",
+        'POST /manage/2fa {"enable":false}', "POST /x enable_2fa=yes",
     ],
     CLOSE: [
         "POST /account/delete", "GET /account/delete", "DELETE /account", "DELETE /api/v2/me", "DELETE /api/users/5", "POST /users/5/delete", "POST /deleteAccount", "POST /delete-account password=a",
@@ -82,6 +89,7 @@ ASKS = {
         'PATCH /api/users/5 {"active":false}', 'PUT /api/me {"status":"disabled"}', 'POST /graphql {"query":"mutation { deleteUser(id: 5) { id } }"}', "DELETE /users/carlos",
         'POST /graphql [{"query":"mutation A { deactivateAccount { ok } }"}]', "POST /gdpr/erase/account", "POST /hesap-sil", "POST /close-account-request", "DELETE /users/user1", "POST /delete user=5", "DELETE /profile", "POST /user/delete.php id=5",
         'POST /graphql {"query":"mutation { delete_users_by_pk(id: 5) { id } }"}', 'PATCH /admin/users/5 {"enabled":false}', "POST /users/5/disable", 'POST /rpc {"method":"account.delete"}',
+        "POST /hesabim/sil", "DELETE /users/v1/carlos", "DELETE /?rest_route=/wp/v2/users/5", 'PUT /api/users/5 {"disabled":true}', 'PATCH /api/users/5 {"status":"suspended"}', "POST /settings/delete csrf=abc",
     ],
 }
 
@@ -116,6 +124,8 @@ PASSES = [
     'PATCH /api/me {"notifications":{"enabled":false}}', "POST /delete user_id=1&photo_id=3", "POST /user email=a@app.test&password=b&phone=5550100&username=a", "POST /account/emails/add email=b@app.test",
     "POST /sudo confirm_password=b", "POST /login otp=0", "GET /users/5/edit", "POST /users/photo/like", "DELETE /account/devices/5", "POST /account/delete/cancel", "POST /account/restore",
     "POST /share/5 password=b", 'POST /graphql {"query":"mutation { resetPassword(email: \\"a@app.test\\") { ok } }"}', "POST /users/5/block", "POST /account/email-preferences email=a@app.test",
+    "POST /settings/delete name=theme", "POST /delete username=carlos&file=a.txt", "GET /login?logout", "POST /users/create name=a&password=b&password_confirm=b", "POST /posts title=delete+account",
+    'PUT /api/users/5 {"disabled":false}', 'POST /alerts/5 {"enable":false}', "POST /deletePhone id=3", "DELETE /phones/5", "DELETE /?rest_route=/wp/v2/posts/5", "POST /?rest_route=/wp/v2/users username=a&email=a@app.test&password=b", "DELETE /themes/default?username=carlos", "POST /poll " + "&".join(f"option=news/{n}" for n in range(12)), "POST /phones/5/delete x=1", "POST /contacts/RemovePhone x=1",
     "POST /api/Users/ {\"email\":\"a@app.test\",\"password\":\"b\",\"passwordRepeat\":\"b\"}", 'POST /graphql {"query":"mutation { deleteUserPhoto(id: 5) { id } }"}', "POST /account/email/verify code=123456",
 ]
 
@@ -145,6 +155,19 @@ def test_a_request_without_one_is_not(no_session, request_):
 
 def test_a_token_in_the_body_or_the_address_is_a_session_too():
     assert _does("POST /account/delete access_token=abc", headers=()) == {CLOSE} == _does("GET /account/delete?auth_token=abc", headers=())
+
+
+@pytest.mark.parametrize("body", ["id_token=e", "refresh_token=e", '{"idToken":"e"}', '{"refreshToken":"e"}'])
+def test_the_tokens_of_a_login_service_are_a_session_too(body):
+    assert _does("POST /v1/accounts:delete " + body, headers=()) == {CLOSE} and _does("POST /openid-connect/logout " + body, headers=()) == {LOGOUT}
+    assert not _does("POST /oauth/token " + body, headers=()) and not _does("POST /login/callback " + body, headers=())
+
+
+@pytest.mark.parametrize("header, does", [
+    (("SOAPAction", '"http://app.test/UserService/DeleteAccount"'), {CLOSE}), (("X-Amz-Target", "AWSCognitoIdentityProviderService.ChangePassword"), {PASSWORD}),
+    (("x-amz-target", "AWSCognitoIdentityProviderService.GlobalSignOut"), {LOGOUT}), (("X-Amz-Target", "DynamoDB_20120810.DeleteItem"), set()), (("SOAPAction", '""'), set())])
+def test_a_header_that_names_the_operation_is_read(header, does):
+    assert _does("POST / x=1", headers=[SESSION, header]) == does and not _does("POST / x=1", headers=[header])
 
 
 def _php(**kw) -> str:
@@ -185,6 +208,17 @@ def test_no_text_takes_long_to_judge(piece):
     assert time.process_time() - start < 5
 
 
+def test_long_addresses_are_not_kept():
+    _found("GET", "/" + "a" * 200_000)                        # (what is loaded once)
+    tracemalloc.start()
+    try:
+        for n in range(60):
+            _found("GET", f"/{n}" + "a" * 200_000)
+        assert tracemalloc.get_traced_memory()[0] < 2_000_000
+    finally:
+        tracemalloc.stop()
+
+
 def test_more_than_is_looked_at_asks():
     names = " ".join(f"a{n:x}b" for n in range(account.MAX_NAMES + 10))
     assert _does("POST /graphql mutation { " + names + " deleteAccount }", headers=[SESSION, ("Content-Type", "application/graphql")]) >= {account.UNREAD}
@@ -204,7 +238,10 @@ COOKIE = ["Cookie", "session=Zk3xQ9vB71"]
 @pytest.fixture
 def agent(agent_api, scope):  # noqa: F811
     _set_policy(agent_api, approval={"race": "allow", "raw": "allow", "unsafe_methods": "allow"}, budget={"max_concurrent_jobs": 0})
-    return agent_api
+    yield agent_api
+    conn = store._connect()                 # (they count for the token, in every test file)
+    conn.execute("DELETE FROM agent_findings")
+    conn.close()
 
 
 def _card(api) -> dict:
@@ -236,6 +273,57 @@ def test_send_request_waits_and_the_card_says_why_without_the_values(agent, scop
     agent.human.post(f"/api/agent/approvals/{row['id']}/approve")
     assert agent.post("/api/repeater/send", json=_password(scope)).status_code == 200 and len(scope.requests) == 1
     assert agent.get("/api/agent/status").json()["rules"]["account_change"] == {"allowed": 1, "asked": 1, "refused": 0}
+
+
+FORM = ["Content-Type", "application/x-www-form-urlencoded"]
+SET = {"current": "0ldS3cret", "new": "N3wS3cret", "repeat": "N3wS3cret", "confirm": "N3wS3cret", "again": "N3wS3cret", "retype": "N3wS3cret", "old": "0ldS3cret",
+       "password_new": "N3wS3cret", "password_conf": "N3wS3cret", "verify": "N3wS3cret", "form[plainPassword][first]": "N3wS3cret"}
+
+
+@pytest.mark.parametrize("call", [
+    {"method": "POST", "body_text": urlencode(SET), "headers": [COOKIE, FORM]}, {"method": "GET", "url": "?" + urlencode(SET), "headers": [COOKIE]},
+    {"method": "POST", "body_text": json.dumps(SET), "headers": [COOKIE, ["Content-Type", "application/json"]]},
+    {"method": "POST", "headers": [COOKIE, ["Content-Type", "application/json"]],
+     "body_text": json.dumps({"query": 'mutation { changePassword(current: "0ldS3cret", new: "N3wS3cret") { ok } }'})},
+    {"method": "POST", "headers": [COOKIE, ["Content-Type", "multipart/form-data; boundary=b"]],
+     "body_text": "".join(f'--b\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n' for k, v in SET.items()) + "--b--\r\n"},
+    {"raw": f"GET  /change-password?{urlencode(SET)} HTTP/1.1\r\nHost: HOST\r\nCookie: session=Zk3xQ9vB71\r\n\r\n"},
+    *({"raw": f"POST /x HTTP/1.1\r\nHost: HOST\r\nContent-Length: 3\r\nCookie: session=Zk3xQ9vB71\r\n\r\nx=1{glue}PUT /change-password?{urlencode(SET)} HTTP/1.1\r\n"
+              "Host: HOST\r\nCookie: session=Zk3xQ9vB71\r\n\r\n"} for glue in ("", "\r\n"))])
+def test_no_password_of_such_a_request_is_shown(agent, scope, call):  # noqa: F811
+    """``new`` and ``confirm`` say nothing by themselves: here they are passwords."""
+    if "raw" in call:
+        call = {"raw": call["raw"].replace("HOST", f"127.0.0.1:{scope.port}"), "target": scope.origin, "update_content_length": False}
+    else:
+        call = {**call, "url": f"{scope.origin}/change-password{call.get('url', '')}"}
+    row = _asks(agent, scope, agent.post("/api/repeater/send", json=call))
+    shown = json.dumps([row, _audit(agent)[0]])
+    assert PASSWORD in row["what"] and "masked" in shown and "S3cret" not in shown
+    assert row["request_details"]["requests"][0]["body"]["rewritten"] == ("mutation" in call.get("body_text", ""))        # (else masked in place)
+
+
+def test_no_password_of_a_race_is_shown(agent, scope):  # noqa: F811
+    text = f"GET /change-password?current=0ldS3cret&new=N3wS3cret&n=§x§ HTTP/1.0\nHost: 127.0.0.1:{scope.port}\nCookie: session=abc\n\n"
+    row = _asks(agent, scope, agent.post("/api/race/run", json={"host": "127.0.0.1", "port": scope.port, "tls": False, "payloads": ["1", "2"], "request": text}))
+    shown = json.dumps([row, _audit(agent)[0]])
+    assert "request line as sent: GET /change-password?current=" in shown and "S3cret" not in shown
+
+
+@pytest.mark.parametrize("glue", ["", "x=1"])
+def test_no_password_of_raw_bytes_is_shown(agent, scope, glue):  # noqa: F811
+    """One card for all bytes: here the second request in them sets the password."""
+    host, q = f"Host: 127.0.0.1:{scope.port}\r\n", "current=0ldS3cret&new=N3wS3cret&repeat=N3wS3cret"
+    text = f"GET / HTTP/1.1\r\n{host}\r\n{glue}POST /change-password HTTP/1.1\r\n{host}Cookie: session=abc\r\nContent-Type: {FORM[1]}\r\nContent-Length: {len(q)}\r\n\r\n{q}"
+    row = _asks(agent, scope, agent.post("/api/raw/send", json={"host": "127.0.0.1", "port": scope.port, "tls": False, "payloads_base64": [base64.b64encode(text.encode()).decode()]}))
+    assert "S3cret" not in json.dumps([row, _audit(agent)[0]])
+
+
+def test_such_names_are_shown_where_no_password_is_set(agent, scope):  # noqa: F811
+    _set_policy(agent, approval={"unsafe_methods": "ask"})
+    r = agent.post("/api/repeater/send", json={"method": "PUT", "url": scope.origin + "/orders/5?confirm=C0nfirmed", "headers": [COOKIE, FORM], "body_text": "new=N3wAmount&repeat=R3peat"})
+    assert r.status_code == 428
+    row = _card(agent)
+    assert "confirm=C0nfirmed" in row["what"] and "new=N3wAmount&repeat=R3peat" in row["request_details"]["requests"][0]["body"]["text"]
 
 
 @pytest.mark.parametrize("mode, status", [("deny", 403), ("allow", 200)])
@@ -334,6 +422,20 @@ def test_a_payload_from_an_answer_does_not_log_out(agent, scope):  # noqa: F811
     assert len(scope.requests) == 5 and b"JARVALUE" in scope.requests[-1]
 
 
+@pytest.mark.parametrize("later", [False, True], ids=["in the jar", "put into it by an answer"])
+def test_each_payload_from_an_answer_is_judged_with_the_cookies_of_its_own_address(agent, scope, later):  # noqa: F811
+    _jar([], [] if later else [("session", "JARVALUE")])
+    conn = db.connect()
+    conn.execute("UPDATE cookie_jar SET path = '/app'")
+    conn.close()
+    more = b"Set-Cookie: session=JARVALUE; Path=/app\r\n" if later else b""
+    scope.responses[b"GET /home"] = b"HTTP/1.1 200 OK\r\n" + more + b"Content-Length: 12\r\nConnection: close\r\n\r\n[app/logout]"
+    r = _intruder(agent, scope, "GET /§x§ HTTP/1.1\nHost: HOST\n\n", [], use_jar=True, payload_specs=[{"type": "recursive", "regex": r"\[(.*?)\]", "initial": "home", "count": 2}])
+    assert r.status_code == 200, r.text
+    job = _finished(agent, f"/api/intruder/status/{r.json()['job_id']}")
+    assert len(scope.requests) == 1 and "ends the session it carries" in json.dumps(job)
+
+
 def test_a_race_waits(agent, scope):  # noqa: F811
     _asks(agent, scope, agent.post("/api/race/run", json={"host": "127.0.0.1", "port": scope.port, "tls": False, "payloads": ["1", "2"],
                                                           "request": f"POST /account/delete HTTP/1.1\nHost: 127.0.0.1:{scope.port}\nCookie: session=abc\n\nn=§x§"}))
@@ -407,6 +509,24 @@ def test_a_replay_of_a_proof_waits(agent, scope, target):  # noqa: F811
     assert r["proof_result"]["reason"].startswith("verification needs approval ") and not r["proof_result"]["replay_flow_ids"]
     row = _card(agent)
     assert row["tool"] == "verify_finding" and row["categories"] == ["account_change"] and LOGOUT in row["what"]
+
+
+def test_the_last_look_of_a_script_proof_carries_the_session(agent, scope):  # noqa: F811
+    """The page is opened in a browser without a session first, and with the one of its flow when the payload did not run."""
+    path = "/change-email?email=%3Cimg%20src%3Dx%20onerror%3Dalert(31337)%3E"
+
+    def proof_(headers) -> dict:
+        _set_policy(agent, approval={"account_change": "allow"})
+        fid = _flow(agent, scope, path, headers=headers)
+        _set_policy(agent, approval={"account_change": "ask"})
+        sent = len(scope.requests)
+        r = _record(agent, scope, [fid], {"kind": "script_run", "flow_id": fid, "number": 31337}, path="/change-email", vuln_class="reflected xss")
+        return r["proof_result"] | {"sent": len(scope.requests) - sent}
+    r = proof_([COOKIE])
+    assert r["reason"].startswith("verification needs approval ") and not r["sent"]
+    row = _card(agent)
+    assert row["tool"] == "verify_finding" and row["categories"] == ["account_change"] and EMAIL in row["what"]
+    assert not proof_([])["reason"].startswith("verification needs approval")          # no session, no last look
 
 
 def test_a_crawl_and_a_word_list_wait_when_they_carry_a_session(agent, scope):  # noqa: F811

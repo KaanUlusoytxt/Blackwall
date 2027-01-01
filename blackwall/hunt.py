@@ -138,7 +138,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "All limits are for the attempts together.")
     p.add_argument("--session", action="append", metavar="NAME=FLOW",
                    help="an account the agent may use, logged in by you: a short name and the number of a request in History that "
-                        "you made with it (a GET of a page only a logged-in user gets). Give it twice for two accounts. The agent "
+                        "you made with it (a GET of a page only a logged-in user gets). Give it up to three times: two users, and a third one "
+                        "to prove that one reads the other's data. The agent "
                         "gets the name and the number, never the cookie. Use test accounts only.")
     return p
 

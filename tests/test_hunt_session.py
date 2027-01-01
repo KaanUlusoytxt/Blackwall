@@ -98,7 +98,7 @@ def lab(agent_api, monkeypatch):
 
     def mint(*flows, target=None):
         return agent_api.human.post("/api/agent/tokens", json={"label": "hunt", "sessions": {
-            "target": target or site.origin + "/", "accounts": [{"name": n, "flow_id": f} for n, f in zip("AB", flows)]}})
+            "target": target or site.origin + "/", "accounts": [{"name": n, "flow_id": f} for n, f in zip("ABC", flows)]}})
 
     def start(*flows):
         """A hunt with accounts A and B: its client, what came back to its process, and the MCP tools on it."""
@@ -213,7 +213,7 @@ def test_two_names_for_one_login_and_a_host_out_of_scope_are_refused(lab):
     _set_scope("10.9.9.9")
     assert "not in Blackwall's scope" in lab.mint(a).json()["detail"]
     assert lab.human.post("/api/agent/tokens", json={"sessions": {"target": "http://x/", "accounts": [
-        {"name": n, "flow_id": i} for i, n in enumerate("ABC", 1)]}}).status_code == 422
+        {"name": n, "flow_id": i} for i, n in enumerate("ABCD", 1)]}}).status_code == 422
 
 
 def test_an_agent_cannot_give_itself_a_session(lab):
@@ -775,7 +775,7 @@ def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_here):
 # -- the command -------------------------------------------------------------------------------------
 @pytest.mark.parametrize("words,why", [
     (["A"], "needs NAME=FLOW"), (["A=x"], "needs NAME=FLOW"), (["A b=1"], "needs NAME=FLOW"), (["A=0"], "needs NAME=FLOW"),
-    ([f"A={'n' * 21}"], "needs NAME=FLOW"), (["A=1", "A=2"], "two names"), (["A=1", "B=1"], "two requests"), (["A=1", "B=2", "C=3"], "at most 2")])
+    ([f"A={'n' * 21}"], "needs NAME=FLOW"), (["A=1", "A=2"], "two names"), (["A=1", "B=1"], "two requests"), (["A=1", "B=2", "C=3", "D=4"], "at most 3")])
 def test_the_command_refuses_what_is_no_session(hunt_env, tmp_path, capsys, words, why):  # noqa: F811
     assert hunt.main(["https://target.test/", "--out", str(tmp_path / "o"), *(f"--session={w}" for w in words)]) == 125
     err = capsys.readouterr().err

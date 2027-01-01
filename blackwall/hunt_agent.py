@@ -277,15 +277,15 @@ The operator logged in for you: the task names each account and the number of a 
   that where the request needs it, together with session_from_flow_id of A: the engine sends the real value.
 - Two accounts: look at B's own pages with B's session and note the ids in them and a text that only B has. Then request
   B's object with A's session. When A gets it, that is an access bug. Proof: replay_marker with flow_id = A's request and
-  owner_flow_id = B's own view. Its control is a third login that must NOT get the data: if the site lets you register,
-  register one (use its session by the number of a request you sent with it). Without a third login, or when the third one
+  owner_flow_id = B's own view. Its control is a third login that must NOT get the data: account C when you have one, or
+  one you register if the site lets you (use its session by the number of a request you sent with it). Without a third login, or when the third one
   gets the data as well, the engine cannot prove it: record it without a proof, with A's request and B's own view in
   flow_ids and B's text in evidence.
 - One account: an access bug is a candidate as well, unless you can register the others.
 - Change only data of these accounts and of those you registered. What would log an account out, change its password,
   e-mail address or second factor, or delete it waits for a human ("pending approval"): leave it, it ends your access.
 - "account_state" in a result: that account is logged out and stays closed for the rest of the run. Record what you have
-  and go on with the other account or without a session.
+  and go on with another account or without a session.
 """
 
 
@@ -631,7 +631,7 @@ FINDING_STATUSES = ("proven", "candidate", "false_positive")
 # findings of other runs on a shared token never leak into this run's report.
 HUNT_RUN = "hunt-" + secrets.token_hex(4)
 ENGINE_TIMEOUT = 15.0
-LAST_LOOK_S = 90.0                 # ... and for asking the site about two accounts (hunt_login.CHECK_TIMEOUT_S each request)
+LAST_LOOK_S = 135.0                # ... and for asking the site about three accounts (hunt_login.CHECK_TIMEOUT_S each request)
 
 
 def fetch_engine_findings(env: dict | None = None) -> list[dict]:

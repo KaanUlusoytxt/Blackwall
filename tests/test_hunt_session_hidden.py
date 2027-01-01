@@ -389,8 +389,9 @@ def test_a_small_box_still_tells_that_the_account_is_logged_out(lab):
 def test_two_sessions_of_one_user_do_not_start(lab):
     lab.site.who["al.9988776655443322"] = "alice"
     a, a2, b = lab.user(sid=ALICE), lab.user(sid="al.9988776655443322"), lab.user(sid=BOB)
-    r = lab.mint(a, a2)
-    assert r.status_code == 400 and "they are the same user" in r.json()["detail"], r.text
+    for given in ((a, a2), (a, b, a2), (b, a, a2)):
+        r = lab.mint(*given)
+        assert r.status_code == 400 and "they are the same user" in r.json()["detail"], r.text
     assert lab.mint(a, b).status_code == 200
 
 

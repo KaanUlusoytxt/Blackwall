@@ -156,20 +156,22 @@ Your own requests (the UI, the human token) are never judged or counted.
   account is lost when it gets another password. A request that **carries a session** and looks like one of these waits:
   logging out or ending sessions; setting a password (`new_password` and the like, which `password_guess` does not count); another
   e-mail address, phone number or two-step login, or turning that off; deleting, closing or disabling an account. *How it is read:* the parts of
-  the path, the names of the fields, action parameters (`?action=logout`, `page=`, JSON-RPC `method`), `_method` and override headers and
-  GraphQL mutation names, together and whatever the method (`GET /logout` too), in forms, multipart, JSON, XML, GraphQL and serialized data, chunked
+  the path, the names of the fields, action parameters (`?action=logout`, `page=`, JSON-RPC `method`), `_method` and override headers, the operation in
+  `SOAPAction` or `X-Amz-Target`, and GraphQL mutation names, together and whatever the method (`GET /logout` too), in forms, multipart, JSON, XML, GraphQL and serialized data, chunked
   or gzip bodies, and requests inside a body. A phrase counts only when every word in it is known: `/account/delete` and
   `DELETE /users/5` ask, `/account/delete-photo`, `DELETE /users/5/comments/9` and `/cart/remove` do not. *A session* is an `Authorization` or
-  other credential header, a token in the query or body, or any cookie that is not an analytics or CSRF cookie; also what the engine adds: global headers, the cookie
+  other credential header, a token in the query or body (`access_token`, `id_token`, `refresh_token`, `session_id` and the like), or any cookie that is not an analytics or CSRF cookie; also what the engine adds: global headers, the cookie
   jar with `use_jar`, a session rule. The window of `browser_open` always counts as having one. Without a session nothing asks.
   *What goes without asking:* logging in, signing up, asking for a password reset, opening a page (`GET /settings/password`), a search by
   `email`, changing a name or a biography, contact and newsletter forms, deleting ordinary content. In `run_authz` with `skip_writes` a recorded `GET /logout` is left out like a `POST`.
-  The approval and the audit row say what the request does (`changes the password of the session's account`), without the values. When an approved Intruder call takes its payloads from the
-  answers, a payload that would do more than the approval named is not sent.
+  The approval and the audit row say what the request does (`changes the password of the session's account`). Passwords are masked in both, and in a
+  request that sets a password so are the fields that are one only there: `new`, `current`, `old`, `confirm`, `repeat`, `again`, `retype`, `verify` and
+  `password_conf`. Everything else is shown, the new e-mail address or phone number too, so that you can judge it. When an approved Intruder call takes its payloads from the
+  answers, a payload that would do more than the approval named is not sent; each is judged with the jar's cookies for its own address.
   **It is a sign, not a lock.** *Not seen:* other words (`/bye`, `/u/5?x=9`) and most other languages (a few Turkish words are known), an action that only an id or
-  the server's own state decides, a field that means a password but is called otherwise, a change of role, name or payment, a `POST` to a list of sessions or tokens, what a plugin changes before sending,
+  the server's own state decides, a field that means a password but is called otherwise, a SOAP call that names its operation only in the body, a change of role, name or payment, a `POST` to a list of sessions or tokens, what a plugin changes before sending,
   and everything that goes through the proxy listener (below). *Asks without need:* a profile form that sends the unchanged e-mail address or phone number along,
-  a password reset with a token while an anonymous session cookie is there, `GET /account/delete` where that is only the question "are you sure?", an administrator's change
+  a shared link, note or file that gets a password of its own (`password` with `password_confirm`, and no word about what it is for), a password reset with a token while an anonymous session cookie is there, `GET /account/delete` where that is only the question "are you sure?", an administrator's change
   of another account, and **an account that the agent opened itself for the test**: the engine cannot tell it from yours. For a run without you, with accounts
   you can lose, set the category to `allow`.
 - **Serialized data.** The rules look into serialized objects that a request carries raw (also as binary data in a form, cookie, query or
@@ -204,7 +206,7 @@ Your own requests (the UI, the human token) are never judged or counted.
 (a new approval was opened) and `refused`. All categories are in it. `blackwall hunt` writes it to `run.json` (`engine.rules`) and
 names what was held back at the end. One call can count in several categories; repeating a call whose approval is still open does
 not count again; calls over the budget are not in it. The audit row of a call names its categories. Passwords and codes are in
-neither: they are kept only as keyed digests in memory. An approval shows them masked, by the same field names, in the query, headers,
+neither: they are kept only as keyed digests in memory. An approval shows them masked, by the same field names (a few more in a request that sets a password, see `account_change`), in the query, headers,
 forms, multipart, JSON, and in a GraphQL or XML body or a GraphQL query inside JSON. Only the field's own value is hidden, never the
 same word elsewhere, and a code only when it is one word of letters, digits, `-` and `_`. **Shown as it is**, because masking it could
 hide something else from you: a value inside serialized data, a GraphQL variable under another name (`$q`) or its default, a list or a value behind a comment in GraphQL, GraphQL, XML or JSON inside a form value, JSON inside a JSON string, a list
@@ -456,7 +458,7 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   values of their sessions (next item).
 - **Sessions: only the ones you give it.** Without `--session` the agent works as a visitor and with accounts it opens itself.
   `--session A=1234` lends it an account that **you** logged in to: a name and the number of a request in History that you made
-  with it. Give the option twice for two accounts (access tests between users). **Use test accounts only:** the agent can change
+  with it. Give the option twice for two accounts (access tests between users), and a third time to have such a bug proven. **Use test accounts only:** the agent can change
   and delete what the account can, and the pages it reads go to the model.
   - **Which request.** A `GET` without a body, to the scheme, host and port of the hunt's URL, of a page that only a logged-in
     user gets (the account page). Before the run the engine sends it with the session and with a broken one: the same request
@@ -513,10 +515,10 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     closed. A `403`, `404`, `429`, `5xx`, a maintenance page or no answer closes nothing. A closed account stays closed for the
     run: each use is refused before anything is sent, a running `run_intruder`, `crawl`, `discover_content` or `run_authz` with
     it stops and says so (pages that led to the login after it was last seen logged in are counted in `logged_out_answers` and
-    not listed), and the agent is told (`account_state`; `get_agent_status` lists the accounts) to record what it has and to go on with the other account or without.
+    not listed), and the agent is told (`account_state`; `get_agent_status` lists the accounts) to record what it has and to go on with another account or without.
     **Blackwall does not log in again and never asks for a password**: log in yourself and start a new run.
-  - **What two accounts can prove.** When A gets B's data, the [`replay_marker`](#proven-findings) proof needs a third login that
-    does not get it. The agent registers one where the site lets it; without one, and where every logged-in user gets every
+  - **Why a third account.** When A gets B's data, the [`replay_marker`](#proven-findings) proof needs a third login that
+    does not get it. Give it as a third `--session`, or the agent registers one where the site lets it; without one, and where every logged-in user gets every
     record, the finding stays a candidate for you to confirm.
   - **Limits.** The agent cannot alter a session value it does not see (tampering with the session cookie or a JWT needs an account
     of its own). On a site that ends the old session with each renewal, choose the newest request; the run then ends the login
