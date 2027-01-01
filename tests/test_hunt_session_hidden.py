@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import time
+from urllib.parse import unquote
 
 import pytest
 
@@ -123,21 +124,41 @@ def test_a_websocket_message_is_searched_as_it_is_shown(lab):
 
 
 # -- a marker, a pattern, an error ----------------------------------------------------------------------
-def _claim(h, **proof):
-    return h.c.post("/api/agent/findings", json={"title": "t", "vuln_class": "xss", "url": "http://127.0.0.1/", "evidence": "e",
+def _claim(h, url, **proof):
+    return h.c.post("/api/agent/findings", json={"title": "t", "vuln_class": "sqli", "url": url, "evidence": "e",
                                                  "confidence": "high", "proof": proof}).json()
 
 
 def test_a_proof_does_not_tell_what_the_engine_added(lab):
+    """The reason of a refusal shows how two requests differ, without the start they share: half a value would not be recognised.
+    And whether a number stands in a hidden value is no reason either."""
     a = lab.user(sid=ALICE)
     h = lab.start(a)
-    ids = [_send(lab, f"/echo?n={i}", a)["id"] for i in range(4)]
-    say = lambda **p: json.dumps(_claim(h, **p))          # noqa: E731
-    timing = say(kind="timing", flow_id=ids[1], double_flow_id=ids[2], baseline_flow_id=ids[3], param="cookie:sid", delay_s=7.7, double_delay_s=15)
-    assert ALICE not in timing and ALICE[:12] not in timing
-    right, wrong = (say(kind="reflection", flow_id=ids[1], marker=m + "zz") for m in (f"lang=en; sid={ALICE[:9]}"[:-2], "lang=en; sid=al.9999"))
-    strip = lambda s: re.sub(r"\d+", "", s.replace(ALICE[:9], ""))          # noqa: E731
-    assert strip(right).count("marker") == strip(wrong).count("marker")
+
+    def send(sid):
+        return h.c.post("/api/repeater/send", json={"url": lab.site.origin + "/account", "headers": [["Cookie", f"lang=en; sid={sid}"]]}).json()["id"]
+    with_session, other, start = _send(lab, "/account", a)["id"], send("zz"), send("a")
+    said = {}
+    for delay in (7, 8):
+        r = _claim(h, lab.site.origin + "/account", kind="timing", flow_id=with_session, double_flow_id=other, baseline_flow_id=start, min_delay_s=delay)
+        said[delay] = json.dumps(r, ensure_ascii=False).replace(f"{delay}", "N")
+        assert "must contain the delay" in said[delay] and "«session A»" in said[delay], r
+        assert not any(unquote(ALICE)[i:i + 5] in json.dumps(r) for i in range(len(unquote(ALICE)) - 5)), r
+    assert said[7] == said[8] and "7" in ALICE and "8" in ALICE
+
+
+def test_what_a_reason_quotes_is_cleaned_before_it_is_cut(lab):
+    from blackwall import authz
+    from blackwall.proof import flows
+    h = lab.start(lab.user(sid=ALICE))
+    text = "x" * 110 + " " + ALICE
+    assert ALICE[:5] in flows._scrub(text) and ALICE[5:] in flows._shown("cookie:sid", ALICE, ALICE[:5] + "-") and ALICE[:5] in authz.snippet(text, 120)
+    token = agentpolicy.current.set((h.id, h.id))
+    try:
+        assert ALICE[:5] not in flows._scrub(text) and ALICE[5:] not in flows._shown("cookie:sid", ALICE, ALICE[:5] + "-")
+        assert ALICE[:5] not in authz.snippet(text, 120)
+    finally:
+        agentpolicy.current.reset(token)
 
 
 def test_a_marker_is_looked_for_in_what_was_shown(lab):
@@ -178,9 +199,9 @@ def test_patterns_see_what_is_shown(lab):
     job = h.c.post("/api/intruder/start", json={
         "request_text": f"GET /echo?n=§1§ HTTP/1.1\nHost: 127.0.0.1:{lab.site.srv.port}\n\n", "scheme": "http", "host": "127.0.0.1",
         "port": lab.site.srv.port, "payload_sets": [["1"]], "session_from_flow_id": a, "grep": [ALICE[:6], '"b64"'],
-        "grep_extract": ['"raw": "([^"]*)"']}).json()["job_id"]
+        "grep_extract": ['"raw": "([^"]*)"', '"raw": "(.{5})']}).json()["job_id"]          # (five letters nobody would recognise later)
     got = _wait_job(h.c, f"/api/intruder/status/{job}")["results"][0]
-    assert got["grep"] == [False, True] and "«session A»" in json.dumps(got, ensure_ascii=False), got
+    assert got["grep"] == [False, True] and got["extract"] == ["«session A»", "«sess"], got
 
 
 # -- cut values -----------------------------------------------------------------------------------------
@@ -226,13 +247,15 @@ def test_ordinary_words_stay_readable():
 def test_the_forms_that_are_kept_are_limited(monkeypatch):
     monkeypatch.setattr(accounts, "MAX_FORMS", 300)
     a = accounts.Account("A", {"id": 1, "url": "http://t.example.test/a", "req_headers": json.dumps([["Cookie", f"sid={ALICE}"]])})
-    for i in range(1000):
+    now = "new.1a7c3e9b5d1f2"           # (it must outlive every cookie that comes after it)
+    a.adopt(accounts.given(a, a.rows, a.url, [["Set-Cookie", f"sid={now}; Path=/"]])[0])
+    size = []
+    for i in range(3000):
         rows, _ = accounts.given(a, a.rows, a.url, [["Set-Cookie", f"n{i}=r{i}a7c3e9b5d1f2{i}; Path=/"]])
         a.adopt(rows)
-    now = f"new.{1}a7c3e9b5d1f2"
-    a.adopt(accounts.given(a, a.rows, a.url, [["Set-Cookie", f"sid={now}; Path=/"]])[0])
-    assert len(a.rows) <= accounts.MAX_COOKIES + 1 and len(a.values.forms) + len(a.values.exact) < 4000
-    page = f"{ALICE} {now} {a.rows[-2]['value']}"
+        size.append(len(a.values.forms) + len(a.values.exact))
+    assert len(a.rows) <= accounts.MAX_COOKIES + 1 and max(size[2000:]) <= max(size[:1500]), (max(size), len(a.rows))
+    page = f"{ALICE} {now} {a.rows[-1]['value']}"
     assert accounts.hidden([a], page) == " ".join(["«session A»"] * 3)
     assert dict(a.renewed(a.url, a.headers))["Cookie"].startswith(f"sid={now}")
 
@@ -373,8 +396,10 @@ def test_an_account_does_not_become_the_other_one(lab, how):
         return Srv.reply(b"ok", extra=f"Set-Cookie: sid={new}; Path=/\r\n")
     lab.site.pages["/switch"] = link
     a, b = lab.user(sid=ALICE), lab.user(sid=BOB)
-    lab.start(a, b)
-    _send(lab, "/switch", b, method="POST")
+    h = lab.start(a, b)
+    if how != "a new session":          # (also where a new login is taken at once)
+        h.accounts[1].rolls = True
+    _send(lab, "/switch", b, method="POST" if how == "a new session" else "GET")
     assert "Account of bob" in _send(lab, "/orders", b)["resp_body"]["text"] and "Account of alice" in _send(lab, "/orders", a)["resp_body"]["text"]
 
 
