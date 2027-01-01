@@ -120,8 +120,8 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         shown = [_fact("GET", "", _url_target(u), 0, (), raw=(u, [], b""))
                  for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
     elif tool in ("crawl", "discover_content"):
-        cost, summ, planned = _plan_target(tool, m, b)
-        extras = _Extras("crawler" if tool == "crawl" else "discovery", None)
+        cost, summ, planned, loan = _plan_target(tool, m, b)
+        extras = _Extras("crawler" if tool == "crawl" else "discovery", None, loan=loan)
         planned = [extras.judge(f) for f in planned]
         shown = [f for f in planned if f["found"].guesses or f["found"].unread or f["found"].places[1:] or f["account"]]     # what there is to judge
         shown = sorted(shown, key=lambda f: not f["account"])[:20] or (planned[:1] if internal(planned[:1]) else [])

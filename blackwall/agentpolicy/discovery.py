@@ -114,14 +114,9 @@ def discover_refusal(b: dict, words: list, exts: list) -> Optional[str]:
     return None
 
 
-def _gets(urls: list[str], loan: Optional[Loan] = None) -> list[dict]:
+def _gets(urls: list[str]) -> list[dict]:
     seen = Seen()
-    facts = [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
-    if loan is not None:
-        extras = _Extras("crawler", None, plugins_run=False, loan=loan)
-        for f in facts:
-            extras.judge(f)["adds"] = extras.notes(f["raw"][0], ())
-    return facts
+    return [_fact("GET", f"GET {re.sub(r'^[^/]*//[^/?#]*', '', u) or '/'} HTTP/1.1", _url_target(u), 0, (), raw=(u, [], b""), seen=seen) for u in urls]
 
 
 def without_account_words(base: str, words: list[str], exts: list[str]) -> tuple[list[str], list[str]]:
@@ -166,9 +161,9 @@ def page_refusal(url: str, loan: Optional[Loan] = None) -> Optional[str]:
     return why
 
 
-def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
-    """(cost, summary, the requests known now) of an agent crawl / content discovery; RuleRefused if the agent rules refuse
-    it. Known are the first page of a crawl and every try of a discovery; the links a crawl finds are judged one by one
+def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict], Optional[Loan]]:
+    """(cost, summary, the requests known now, the session they go with) of an agent crawl / content discovery; RuleRefused if
+    the agent rules refuse it. Known are the first page of a crawl and every try of a discovery; the links a crawl finds are judged one by one
     (``page_refusal``)."""
     sess = {"session_from_flow_id": m.session_from_flow_id} if m.session_from_flow_id is not None else {}
     if tool == "crawl":
@@ -176,10 +171,10 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
         if why:
             raise RuleRefused(why)
         cost, start = crawl_cost(b), str(b.get("start_url") or "").strip()
+        loan = lend(m.session_from_flow_id, False, start) if sess else None
         return cost, {"start_url": _url_summary(b.get("start_url") or ""), "max_pages": b.get("max_pages"),
                       "max_depth": b.get("max_depth"), "robots": bool(b.get("robots")),
-                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost} | sess, _gets(
-                          [start], lend(m.session_from_flow_id, False, start) if sess else None)
+                      "submit_get_forms": bool(b.get("submit_get_forms")), "max_requests_est": cost} | sess, _gets([start]), loan
     import httpx
     from blackwall import target
     try:
@@ -200,4 +195,4 @@ def _plan_target(tool: str, m, b: dict) -> tuple[int, dict, list[dict]]:
     cost = len(words) * len(exts) + len(exts)       # + one "not found" baseline per extension
     return cost, {"base_url": _url_summary(b.get("base_url") or ""), "wordlist": b.get("wordlist"),
                   "words": len(words), "extensions": exts[:10], "max_requests_est": cost} | sess, _gets(
-                      [target.try_url(base, w, e) for e in exts for w in words], loan)
+                      [target.try_url(base, w, e) for e in exts for w in words]), loan

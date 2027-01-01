@@ -762,7 +762,7 @@ def test_the_run_directory_holds_names_and_numbers_only(lab, hunt_here):
     for file in (out / "run.json", out / "work" / "result.json"):
         got = json.loads(file.read_text())["sessions"]
         assert [(s["name"], s["flow_id"], s["state"]) for s in got] == [("A", a, "logged in"), ("B", b, "logged in")] and all(s["at"] for s in got)
-    assert f"Account A: the session of request {a}, still logged in at the end" in (out / "work" / "report.md").read_text()
+    assert f"Account A: the session of request {a}, last seen logged in at 2" in (out / "work" / "report.md").read_text()
     files = [f for f in out.rglob("*") if f.is_file()]
     assert {"run.json", "result.json", "report.md", "transcript.jsonl"} <= {f.name for f in files}
     said = (out / "work" / "transcript.jsonl").read_text()

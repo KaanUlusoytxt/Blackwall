@@ -7,7 +7,7 @@ Short notes per release; the full text of each is on the
 
 ### Added
 
-- `blackwall hunt --session NAME=FLOW` (at most twice) lends the agent an account you logged in to, by the number of a request in History: pages behind a login, and access tests between two users. The engine checks before the run that the session works, keeps the cookies to itself (the agent, its process and the run directory get the name and the number only), and follows cookies the site renews. Use test accounts only. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
+- `blackwall hunt --session NAME=FLOW` (at most twice) lends the agent an account you logged in to, by the number of a request in History: pages behind a login, and access tests between two users. The engine checks before the run that the session works, keeps the cookies to itself (the agent, its process and the run directory get the name and the number only), and follows cookies the site renews. `send_request`, `run_race`, `run_intruder`, `browse_page`, `crawl`, `discover_content` and `run_authz` can use it, and a cookie of the agent's own goes next to it. When the site logs the account out, the engine notices, closes it for the rest of the run, tells the agent, and the report says when; it never logs in itself. Use test accounts only. See [docs/agent-safety.md](docs/agent-safety.md#hunt).
 
 ### Changed
 

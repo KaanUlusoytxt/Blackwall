@@ -323,7 +323,7 @@ def test_an_order_of_b_read_with_a_is_proven_in_a_whole_run(lab, hunt_here, ends
     rc, out, err = hunt_here(lambda argv: idor_agent.run(argv, lambda options: mcp_server), "--session", f"A={a}", "--session", f"B={b}")
     assert rc == 0, err
     report = _check_run(out, lab.site, a, b, ("logged in", ends))
-    assert f"Account A: the session of request {a}, still logged in at the end" in report
+    assert f"Account A: the session of request {a}, last seen logged in at 2" in report
     if ends == "logged out":
         assert re.search(rf"Account B: the session of request {b}\. \*\*The site logged it out at 2\d\d\d-", report)
         assert "account B was logged out at 2" in err and "account A was logged out" not in err

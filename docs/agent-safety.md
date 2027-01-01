@@ -463,26 +463,51 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     the same page (changing tokens and numbers aside), when the first is a login page, a redirect, an error or no longer the
     recorded page, or when this cannot be told, the hunt does not start (exit 125) and says what to choose. Two accounts
     must be two different logins. These 2 or 3 requests per account count against the budget.
+  - **Where it can be used.** `session_from_flow_id` in `send_request`, `run_race`, `run_intruder`, `browse_page`, `crawl` and
+    `discover_content`, `low_from_flow_id` / `priv_from_flow_id` in `run_authz`; `send_raw` has no such parameter. It goes to its
+    own scheme, host and port only: a page, a redirect or a payload that leads to another port or host is sent without it, or
+    not at all. What would cost the account waits for you ([`account_change`](#conduct-rules)). Outside a hunt `run_intruder`,
+    `crawl` and `discover_content` refuse the parameter.
+  - **A cookie of the agent's own** goes next to the session: in a hunt, a typed `Cookie: TrackingId=x'` keeps the account's other
+    cookies, which the engine adds behind it; a name that is typed wins. So one cookie can be tested, and proven, behind a
+    login. What the site sets in place of a cookie that the agent typed is not the account's. (For every other agent a typed
+    `Cookie` header stays the whole one.)
   - **Nothing else of yours.** In every hunt, also one without `--session`, the engine takes a session only from the accounts'
-    requests and from requests the run sent itself: for `send_request`, `run_race`, `browse_page`, `run_authz` and a retest.
+    requests and from requests the run sent itself, in all these tools and for a retest.
     `run_authz` replays a request of yours only with `priv_from_flow_id` in place of its recorded session. Your cookie jar,
     session rules and login macros, and the shared browser windows are closed to it, and `get_flow` and the History search show
     the session headers and cookies of your requests as `«hidden»`. Other agent tokens are not affected.
   - **The values stay in the engine.** The agent, its process in the cage and the run directory get names and numbers only. The
     engine puts the headers on the request, and replaces every value the account has or had in what it answers, and in the audit
-    log, by `«session A»`. `run.json` and `result.json` have `sessions` (name and flow id). History keeps what was sent.
+    log, by `«session A»`. `run.json` and `result.json` have `sessions` (name, flow id, and `state` at the end of the run with
+    its time), `report.md` a line for each account. History keeps what was sent.
   - **Renewed cookies.** When the site sets new cookies in an answer to the account's own session, the account uses them from
     then on, in memory, until the run ends; the recorded request and your cookie jar do not change. New login cookies are
     used at once only after a plain page view of a site that was seen to renew them. In all other cases (after a change, an
     error, a redirect, a sign-out) the engine first asks for the account's page with them, and drops them when it does not
     come (one or two requests, audited as `session_check`). A deleted login cookie is not followed, and neither is a login
-    with a password. A proof still replays its requests byte for byte, with the session they were sent with.
-  - **Limits.** `run_intruder`, `send_raw`, `crawl` and `discover_content` cannot use an account. A `Cookie` header the agent
-    types replaces the account's whole one, and it cannot alter a session value it does not see (cookie and JWT tampering need
-    an account of its own). When the site ends the session during the run, the engine does not log in again. On a site that
-    ends the old session with each renewal, choose the newest request; the run then ends the login of your own browser, a proof
-    can fail because its stored request is out of date, and so can a longer `run_authz`, which takes its sessions once. A
-    token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that repeats one.
+    with a password. Of several answers at once it is not known which one is the newest, so these are asked about too, and on a
+    site that was seen to renew its logins `run_intruder`, `crawl` and `discover_content` send one request at a time. A proof
+    still replays its requests byte for byte, with the session they were sent with.
+  - **When the site logs the account out.** An answer to the account that is a `401`, leads to the login page, is a login form in
+    the place of a page or is what a visitor got for the account's page is a sign, not more: some pages are closed to some
+    users. The engine then asks for the account's own page, at once for the first sign, later again after 30 seconds or 10, 20,
+    40 ... such answers in a row, and at most 20 times in a run. Each time is one request, from the budget and audited as
+    `session_check`. Only when that page is answered like that as well, and once more three seconds later, is the account
+    closed. A `403`, `404`, `429`, `5xx`, a maintenance page or no answer closes nothing. A closed account stays closed for the
+    run: each use is refused before anything is sent, a running `run_intruder`, `crawl`, `discover_content` or `run_authz` with
+    it stops and says so (pages that led to the login after it was last seen logged in are counted in `logged_out_answers` and
+    not listed), and the agent is told (`account_state`; `get_agent_status` lists the accounts) to record what it has and to go on with the other account or without.
+    **Blackwall does not log in again and never asks for a password**: log in yourself and start a new run.
+  - **What two accounts can prove.** When A gets B's data, the [`replay_marker`](#proven-findings) proof needs a third login that
+    does not get it. The agent registers one where the site lets it; without one, and where every logged-in user gets every
+    record, the finding stays a candidate for you to confirm.
+  - **Limits.** The agent cannot alter a session value it does not see (tampering with the session cookie or a JWT needs an account
+    of its own). On a site that ends the old session with each renewal, choose the newest request; the run then ends the login
+    of your own browser, two jobs at once can take the session from each other, a proof can fail because its stored request is
+    out of date or because two of its requests have different session cookies, and so can a longer `run_authz`, which takes its
+    sessions once. A token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that repeats one.
+    XSS that only a logged-in user sees is not proven in the browser (`script_run` opens the page without a session).
   - **Not recognised**, so the agent could read it: a session value the site repeats in another encoding (base64, reversed), a
     script in `browse_page` that changes `document.cookie` before it returns it, a session value that is only a short number
     or an address (hidden in headers, not in pages), and tokens of your own traffic that stand only in URLs, bodies or
@@ -493,7 +518,9 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   delete, deactivate, unsubscribe or close-account, but it does open other links that change something on a `GET` (`/exit`
   too). Every page it finds (link, redirect, `robots.txt`, `GET` form) is judged by the [conduct rules](#conduct-rules)
   before it is requested, like a `send_request`: where that would wait for you or be refused, the crawl leaves the page out
-  and counts it with the reason (`skipped_by_policy`). Neither tool sends the session the agent works with. The requests are charged before they start (`max_pages` in full, also when the site is
+  and counts it with the reason (`skipped_by_policy`). Both go without a session unless the agent names an account of the hunt
+  (`session_from_flow_id`); then `discover_content` also leaves out the words that look like a logout, a deletion or a change of
+  the account (`words_left_out`), whatever the policy allows. The requests are charged before they start (`max_pages` in full, also when the site is
   smaller) and are in History as the run's own (a discovery stores its hits only). Such a flow can be listed as evidence of a
   finding; a proof and the goal check take it only after the agent has sent the request again itself. What still runs when
   the agent ends, or when a new attempt begins, is stopped before the last proofs are waited for.

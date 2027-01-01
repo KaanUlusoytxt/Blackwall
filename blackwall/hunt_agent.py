@@ -23,6 +23,8 @@ and candidates, fetched at the end), ``transcript.jsonl`` (redacted), ``report.m
                    or usage for the last part),
                    "target_down": true (only when set: the target gave no answer at the end of the run. The run ended by
                    itself with stop_reason "error" when the agent did not finish, see MAX_DOWN_ANSWERS),
+                   "sessions": [{"name", "flow_id", "state": "logged in"|"logged out"|"not known", "at": when it was seen so}] (only
+                   with --session; for "not known" the time it was last seen logged in),
                    "provider", "model", "cost_kind": "estimate"|"unknown" (only with --provider: the cost is what the model
                    gate counted from the tokens; the CLI knows no price for these models)}
     with a goal also "attempts": int, "attempt_log": [one object per attempt, see _end_attempt], "no_new_attempt": str|None
@@ -1508,7 +1510,7 @@ def _report(path: str, target: str, result: dict, findings: list[dict], summary:
 
 def _how_it_ended(s: dict) -> str:
     """An account at the end of the run, for its line in the report."""
-    return {"logged in": ", still logged in at the end",
+    return {"logged in": f", last seen logged in at {s.get('at')}",
             "logged out": f". **The site logged it out at {s.get('at')}.** What needs its login was not tested after that",
             "not known": f". It could not be told whether it was logged in at the end (last seen so at {s.get('at')})"}.get(s.get("state"), "")
 
