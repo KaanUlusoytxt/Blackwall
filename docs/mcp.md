@@ -127,7 +127,8 @@ The cookie VALUES a target sets (`Set-Cookie` / `Set-Cookie2` in `send_request` 
 `Secure`, `SameSite` kept; an empty value, a cookie being deleted, stays empty) and named `set-cookie:<name>` in
 `masked_fields`; `reveal_set_cookie=True` shows them, for when the value itself is under test (`jwt_decode`, tampering).
 This is done by the MCP server, in its output only: the engine API, the cookie jar, `session_from_flow_id` and
-`low_from_flow_id` use the real values.
+`low_from_flow_id` use the real values. In a `blackwall hunt` the engine itself goes further: of a request that
+neither the run nor one of its accounts sent it gives an outline without values ([agent-safety.md](agent-safety.md#hunt)).
 History, Repeater and the UI keep the real value, and response bodies, other headers, the request's own `Cookie` /
 `Authorization` and other tokens are not masked. In HTTP/SSE mode the server refuses foreign
 `Host`/`Origin` headers, refuses to bind a non-loopback address unless

@@ -454,8 +454,8 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   links could reach other hosts of your scope through that window, and the browser profiles hold your sessions.
   `get_coverage` and `get_ws_messages` are left out until they are benchmarked, `get_probe_job` goes with `probe_hosts`,
   and `retest_finding` is a separate step after a fix (`HUNT_DROPPED_BLACKWALL_TOOLS` in `blackwall/hunt_agent.py`).
-  `get_history` / `get_flow` / `get_sitemap` can still show the model captured flows and paths of other hosts, without the
-  values of their sessions (next item).
+  `get_history` / `get_flow` / `get_sitemap` also show the model that you sent requests to other hosts, as an outline without
+  values (next item).
 - **Sessions: only the ones you give it.** Without `--session` the agent works as a visitor and with accounts it opens itself.
   `--session A=1234` lends it an account that **you** logged in to: a name and the number of a request in History that you made
   with it. Give the option twice for two accounts (access tests between users), and a third time to have such a bug proven. **Use test accounts only:** the agent can change
@@ -468,27 +468,37 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     large page is enough when it says the same each time it is asked for. The login is a cookie, `Authorization`, or, when the
     request has neither, a header such as `X-Auth-Token` or `X-Api-Key`.
   - **Two accounts** must be two users. Each page is also asked for with the other session: when neither says anything that the
-    other user is not shown, they are taken for one user, or the pages do not say who is logged in, and the hunt does not start.
+    other user is not shown (words, numbers, mail addresses; an id or key that looks random does not count), they are taken for one
+    user, or the pages do not say who is logged in, and the hunt does not start. Nor does it when the site ends a session for
+    asking for another user's page: each account is checked once more after the comparison.
     When a request logs an account in as the other one (a link that logs in), that new session is dropped. On a site that was
     seen to renew its logins this is noticed only when the engine next asks for the account's page.
-    All this is 2 to 8 requests per account, from the budget.
+    All this is 2 to 9 requests per account, from the budget.
   - **Where it can be used.** `session_from_flow_id` in `send_request`, `run_race`, `run_intruder`, `browse_page`, `crawl` and
     `discover_content`, `low_from_flow_id` / `priv_from_flow_id` in `run_authz`; `send_raw` has no such parameter. It goes to its
     own scheme, host and port only: a page, a redirect or a payload that leads to another port or host is sent without it (its
     CSRF and token headers too), or not at all. What would cost the account waits for you ([`account_change`](#conduct-rules)). Outside a hunt `run_intruder`,
     `crawl` and `discover_content` refuse the parameter.
+  - **With the browser it is from.** Some sites end a session that suddenly comes from another browser. So every request to the
+    hunt's target gets the `User-Agent` of the recorded request whose session it carries (one without an account's session: of the
+    first account), unless the agent wrote one itself. `send_raw` sends the bytes as they are written.
   - **A cookie of the agent's own** goes next to the session: in a hunt, a typed `Cookie: TrackingId=x'` keeps the account's other
     cookies, which the engine adds behind it; a name that is typed wins. So one cookie can be tested, and proven, behind a
     login. What the site sets in place of a cookie that the agent typed is not the account's. (For every other agent a typed
     `Cookie` header stays the whole one.)
-  - **Nothing else of yours.** In every hunt, also one without `--session`, the engine takes a session only from the accounts'
-    requests and from requests the run sent itself, in all these tools and for a retest.
-    `run_authz` replays a request of yours only with the account it was made with or with `priv_from_flow_id` in place of its
-    recorded session, without the headers that are hidden from the agent, and not at all when its URL or body holds such a value
-    or a password (the row says so in `skipped`). Your cookie jar, session rules and login macros, and the shared browser windows
-    are closed to it. Your requests are shown with `«hidden»` in place of the values of session headers and cookies, wherever
-    these stand, and of tokens in URLs, bodies and WebSocket messages that are named as one (`token`, `session`, `sid`, `jwt`,
-    `auth`). Other agent tokens are not affected.
+  - **Nothing else of yours.** In every hunt, also one without `--session`, a request in History is one of three:
+    1. one that the run sent itself: shown in full;
+    2. one of yours that went out with the session of an account of the run and nothing else that could be a login (another token, a
+       header of the site's own, an unknown cookie, a password): shown with its headers and bodies, but not the values of session headers and cookies;
+    3. every other one of yours, also when you were not logged in: shown as an **outline**. That is its number, time, method,
+       address, the names of its parameters (query, and the top level of a form or JSON body), status, content type and sizes. Values
+       in the query, and parts of the path that are long or look random, are `«hidden»`. No header, body, redirect or WebSocket
+       message is shown, every search and the site map see the outline only, and `run_authz` does not replay it (`skipped`, or a
+       count in `users_requests`). The agent asks the same address itself and tests that request.
+
+    So nothing in the third kind has to be recognised as a login to be kept back. The engine takes a session only from the
+    accounts' requests and from requests the run sent itself, in all tools and for a retest; your cookie jar, session rules and
+    login macros, and the shared browser windows are closed to a hunt. Other agent tokens are not affected.
   - **The values are not shown.** The agent, its process in the cage and the run directory get names and numbers only. The
     engine puts the headers on the request, and replaces every value the account has or had in what it answers, and in the audit
     log, by `«session A»`. What the agent searches, matches or compares (the History filters, `grep`, `enforce_regex`, a proof's
@@ -503,19 +513,25 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     then on, in memory, until the run ends; the recorded request and your cookie jar do not change. New login cookies are
     used at once only after a plain page view of a site that was seen to renew them. In all other cases (after a change, an
     error, a redirect, a sign-out) the engine first asks for the account's page with them, and drops them when it does not
-    come (one or two requests, audited as `session_check`). A deleted login cookie is not followed, and neither is a login
-    with a password. Of several answers at once it is not known which one is the newest, so these are asked about too, and on a
-    site that was seen to renew its logins `run_intruder`, `crawl` and `discover_content` send one request at a time. A proof
-    still replays its requests byte for byte, with the session they were sent with.
+    come (one or two requests, audited as `session_check`; new cookies that never work are asked about at most 20 times in a run,
+    then they are dropped unasked). A deleted login cookie is not followed, and neither is a login with a password. Of
+    several answers at once it is not known which one is the newest, so these are asked about too, and on a site that was seen to
+    renew its logins `run_intruder`, `crawl` and `discover_content` send one request at a time. A proof still replays its requests
+    byte for byte, with the session they were sent with.
   - **When the site logs the account out.** An answer to the account that is a `401`, leads to the login page, is a login form in
     the place of a page or is what a visitor got for the account's page is a sign, not more: some pages are closed to some
     users. The engine then asks for the account's own page, at once for the first sign, later again after 30 seconds or 10, 20,
     40 ... such answers in a row, and at most 20 times in a run. Each time is one request, from the budget and audited as
-    `session_check`. Only when that page is answered like that as well, and once more three seconds later, is the account
-    closed. A `403`, `404`, `429`, `5xx`, a maintenance page or no answer closes nothing. A closed account stays closed for the
-    run: each use is refused before anything is sent, a running `run_intruder`, `crawl`, `discover_content` or `run_authz` with
-    it stops and says so (pages that led to the login after it was last seen logged in are counted in `logged_out_answers` and
-    not listed), and the agent is told (`account_state`; `get_agent_status` lists the accounts) to record what it has and to go on with another account or without.
+    `session_check`. The account is closed when that page is answered with `401`, as a visitor was answered at the start (the login
+    page, a redirect) or as another account of the run, and once more three seconds later. Other answers could have another reason:
+    a `403` or `404` a block or a new address of the page, a question for the password a page that always asks. Then the engine also
+    asks for up to three other pages the run read with the session, and closes the account only when one of them is no longer given
+    either and is answered as for a broken session, while the site's start page is not blocked too. When no other page says so, or
+    none was read yet, the account stays open and its state is "not known". `429`, `5xx`, a maintenance page or no answer closes
+    nothing. A closed account stays closed for the run: each use is refused before anything is sent, a running `run_intruder`,
+    `crawl`, `discover_content` or `run_authz` with it stops and says so (pages that led to the login after it was last seen
+    logged in are counted in `logged_out_answers` and not listed), and the agent is told (`account_state`; `get_agent_status`
+    lists the accounts) to record what it has and to go on with another account or without.
     **Blackwall does not log in again and never asks for a password**: log in yourself and start a new run.
   - **Why a third account.** When A gets B's data, the [`replay_marker`](#proven-findings) proof needs a third login that
     does not get it. Give it as a third `--session`, or the agent registers one where the site lets it; without one, and where every logged-in user gets every
@@ -524,12 +540,16 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     of its own). On a site that ends the old session with each renewal, choose the newest request; the run then ends the login
     of your own browser, two jobs at once can take the session from each other, a proof can fail because its stored request is
     out of date or because two of its requests have different session cookies, and so can a longer `run_authz`, which takes its
-    sessions once. A token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that repeats one.
+    sessions once. A `timing`, `differential` or `state_change` proof is refused when its requests carry different sessions; where
+    every answer renews the login, only one `run_race` sends them with the same. There, too, of your own requests only the one you
+    named is more than an outline. A token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that
+    repeats one.
     XSS that only a logged-in user sees is not proven in the browser (`script_run` opens the page without a session).
   - **Not shown is not "cannot be found out".** The agent can still get at a value that the site repeats in another encoding
     (base64, reversed) or cut by a parameter of its own, or that a script in `browse_page` changes or cuts before it returns it.
     A value that reads like ordinary text (a word, a date, a number, a path, an address, under 8 characters) is hidden in headers
-    only, or pages would be unreadable; a token of yours under another name in a URL or body is not recognised. Use test
+    only, or pages would be unreadable. In the address of your other requests a word or a number stays readable (`/orders/4711`),
+    and the reason of a refused proof can tell that a text the agent already reads stands in a request of yours too. Use test
     accounts. Global headers you set in Blackwall go on a hunt's requests too.
 - **Crawl and content discovery** stay on the start URL's host name, also when your scope holds more hosts: links, forms,
   `<base>`, redirects and `robots.txt` paths that lead elsewhere are not requested. As for every tool, the scope is about
