@@ -58,8 +58,8 @@ def _visible(text: str, keep: str = "") -> str:
     return "".join(out)
 
 
-def _mask_line(text: str) -> str:
-    return _tokens(ap.mask_query(_USERINFO.sub(rf"\1{REDACTED}@", text), ap.concealed))
+def _mask_line(text: str, named=ap.concealed) -> str:
+    return _tokens(ap.mask_query(_USERINFO.sub(rf"\1{REDACTED}@", text), named))
 
 
 def _tokens(text: str) -> str:
@@ -67,16 +67,16 @@ def _tokens(text: str) -> str:
     return ap._SECRET_QS.sub(lambda m: f"{m.group(1)}={REDACTED}", text)
 
 
-def _passwords(text: str, multipart: bool = False) -> tuple[str, bool]:
+def _passwords(text: str, multipart: bool = False, named=ap.concealed) -> tuple[str, bool]:
     """(text with password values masked, was it written anew). ``mask_named`` parses JSON and writes it anew: of
     two equal keys only the last is left, and the target may read the first. So the values are masked in place where
     that finds all of them."""
-    out, names = ap.mask_named(text, multipart, ap.concealed)
+    out, names = ap.mask_named(text, multipart, named)
     if not names:
         return text, False
 
     def pair(m: re.Match) -> str:
-        hide = m.group(3) and ap.concealed(m.group(1), m.group(3))
+        hide = m.group(3) and named(m.group(1), m.group(3))
         return f'"{m.group(1)}"{m.group(2)}"{ap.MASK}"' if hide else m.group(0)
     try:
         data = json.loads(out)
@@ -91,9 +91,9 @@ def _passwords(text: str, multipart: bool = False) -> tuple[str, bool]:
     return out, True
 
 
-def _mask_body(text: str, multipart: bool = False) -> tuple[str, bool, bool]:
+def _mask_body(text: str, multipart: bool = False, named=ap.concealed) -> tuple[str, bool, bool]:
     """(text, masked, written anew)."""
-    out, anew = _passwords(text, multipart)
+    out, anew = _passwords(text, multipart, named)
     out = _SECRET_LINE.sub(lambda m: f"{m.group(1)}: {REDACTED}", out)
     out = _tokens(out)
     return out, out != text, anew
@@ -105,7 +105,7 @@ def _field(text: str, masked: str, limit: int) -> dict:
             "truncated": len(masked) > limit or len(shown) > limit, "text": shown[:limit]}
 
 
-def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
+def _body(body: bytes, limit: int, multipart: bool = False, named=ap.concealed) -> dict:
     part = body[:_WINDOW]
     try:
         text = part.decode("utf-8")
@@ -113,11 +113,11 @@ def _body(body: bytes, limit: int, multipart: bool = False) -> dict:
         # a character cut by the window is no reason to call the body binary
         text = part[:exc.start].decode("utf-8") if len(body) > _WINDOW and exc.start > len(part) - 4 else None
     if text is not None:
-        out, masked, anew = _mask_body(text, multipart)
+        out, masked, anew = _mask_body(text, multipart, named)
         shown = _visible(out[:limit], "\r\n\t")
         return {"encoding": "text", "text": shown[:limit], "size": len(body), "masked": masked, "rewritten": anew,
                 "truncated": len(body) > _WINDOW or len(out) > limit or len(shown) > limit}
-    out, masked, anew = _mask_body(part.decode("latin-1"), multipart)
+    out, masked, anew = _mask_body(part.decode("latin-1"), multipart, named)
     raw = out.replace(ap.MASK, ap.MASK.encode().decode("latin-1")).encode("latin-1", "backslashreplace")
     return {"encoding": "base64", "base64": base64.b64encode(raw[:limit]).decode("ascii"), "size": len(body),
             "masked": masked, "rewritten": anew, "truncated": len(body) > _WINDOW or len(raw) > limit}
@@ -158,7 +158,7 @@ def request_text(text: str, r, wire: bytes = b"") -> str:
     return " ".join([REDACTED if secret_method(text, r, wire) else words[0], *words[1:]])
 
 
-def _wire(payloads: list[bytes], limit: int) -> dict:
+def _wire(payloads: list[bytes], limit: int, named=ap.concealed) -> dict:
     """All bytes of a raw send, one character per plain ASCII byte, every other one written out (``\\r\\n``, ``\\x00``; a
     backslash as two). Masked piece by piece: a piece ends with its line and in front of every place where a request can
     begin (``hostguard.possible_requests``, over all writes together), and such a request keeps everything but the values in
@@ -186,11 +186,11 @@ def _wire(payloads: list[bytes], limit: int) -> dict:
                     if a + at in secrets:
                         shown = REDACTED
                     elif a + at in starts:
-                        shown = _mask_line(piece)
+                        shown = _mask_line(piece, named)
                     elif folded:
                         shown = f" {REDACTED}"
                     else:
-                        got, _masked, anew = _mask_body(piece)
+                        got, _masked, anew = _mask_body(piece, named=named)
                         shown = piece if anew else got
                 if shown != piece:
                     masked, shown = True, shown.replace(ap.MASK, "\ue000")
@@ -205,13 +205,14 @@ def _wire(payloads: list[bytes], limit: int) -> dict:
 def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
     """(one request as shown, characters it took of ``room``)."""
     url, headers, body = fact["raw"]
+    named = fact.get("hides") or ap.secrets_of(fact.get("found"))
     if fact.get("wire"):
-        u = _field(url, _mask_line(url), min(MAX_URL, room))
-        b = _wire(fact["wire"], max(0, room - len(u["text"])))
+        u = _field(url, _mask_line(url, named), min(MAX_URL, room))
+        b = _wire(fact["wire"], max(0, room - len(u["text"])), named)
         return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
                 "state_changing": True, "notes": [*fact.get("account", ()), *fact["why"], *fact.get("adds", ())], "headers": [], "headers_total": 0,
                 "headers_truncated": False, "body": b, "raw": True}, len(u["text"]) + len(b["text"])
-    u = _field(url, _mask_line(url), min(MAX_URL, room))
+    u = _field(url, _mask_line(url, named), min(MAX_URL, room))
     used = len(u["text"])
     rows: list[dict] = []
     secret = False
@@ -221,17 +222,17 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         name, value = str(name), str(value).strip()
         folded = name[:1] in (" ", "\t") and bool(rows)      # obs-fold: the line continues the value of the one above
         secret = name.strip().lower() in ap._SECRET_HEADERS or (folded and secret)
-        f = _field(value, REDACTED if secret and value else ap.MASK if value and ap.concealed(name.strip(), value)
-                   else _mask_line(value), min(MAX_VALUE, room - used))
+        f = _field(value, REDACTED if secret and value else ap.MASK if value and named(name.strip(), value)
+                   else _mask_line(value, named), min(MAX_VALUE, room - used))
         # the name of a line without a colon is the whole line
-        label = f" {REDACTED}" if folded and secret else _mask_line(name)
+        label = f" {REDACTED}" if folded and secret else _mask_line(name, named)
         shown = _visible(label)
         rows.append({"name": shown[:200], "value": f.pop("text"), **f, "masked": f["masked"] or label != name,
                      "truncated": f["truncated"] or len(shown) > 200})
         used += len(rows[-1]["name"]) + len(rows[-1]["value"])
     types = [str(v).strip().lower() for k, v in headers if str(k).strip().lower() == "content-type"]
     multipart = len(types) == 1 and types[0].startswith("multipart/form-data")
-    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart)
+    b = _body(body, max(0, min(MAX_BODY, room - used)), multipart, named)
     used += len(b.get("text") or b.get("base64") or "")
     return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
             "state_changing": fact["unsafe"] or bool(fact.get("account")), "notes": [*fact.get("account", ()), *fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,

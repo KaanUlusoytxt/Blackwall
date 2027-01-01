@@ -16,11 +16,11 @@ import re
 import time
 from base64 import b64decode
 from itertools import islice
-from typing import Any, Iterable, NamedTuple, Optional
+from typing import Any, Callable, Iterable, NamedTuple, Optional
 from urllib.parse import parse_qsl, unquote, unquote_plus
 
 from blackwall import netguard, serialized
-from blackwall.agentpolicy.account import carries_session, judge, signals, switch
+from blackwall.agentpolicy.account import PASSWORD, called, carries_session, holds_password, judge, signals, switch
 from blackwall.agentpolicy.base import OVERRIDE_HEADERS, clean_text, method_is_unsafe, override_unsafe
 from blackwall.agentpolicy.masking import (
     _FORM_PAIR_RE, _PART_NAME_RE, BLOCK_CHAR, INNER_KEY_RE, LINE_CHAR, MASK, graphql_code, is_password_field,
@@ -392,9 +392,16 @@ def _basic(headers: Iterable[tuple[str, str]]) -> list[str]:
     return [v for v in out if v]
 
 
-def hide(line: str) -> str:
+def secrets_of(found: Optional[Found]) -> Callable[..., bool]:
+    """``concealed`` for the fields of this request: one that sets a password has more of them (``new``, ``repeat``)."""
+    if not found or PASSWORD not in dict(found.account):
+        return concealed
+    return lambda name, value=None: concealed(name, value) or holds_password(name)
+
+
+def hide(line: str, named: Callable[..., bool] = concealed) -> str:
     """A request line for a human, without the passwords and codes in its query."""
-    return _FORM_PAIR_RE.sub(lambda m: f"{m[1]}={MASK}" if m[2] and concealed(unquote_plus(m[1]), unquote_plus(m[2])) else m[0], line)
+    return _FORM_PAIR_RE.sub(lambda m: f"{m[1]}={MASK}" if m[2] and named(unquote_plus(m[1]), unquote_plus(m[2])) else m[0], line)
 
 
 def over_limit(tried: list, guesses: frozenset, limit: int, now: Optional[float] = None) -> list[tuple[str, int, int]]:
@@ -625,7 +632,7 @@ def inspect(method: str, connect: str, raw: tuple, seen: Optional[Seen] = None) 
         guesses |= {(login, v) for v in secrets}
         places += [(at, text, port if one_label is None else one_label) for at, text, one_label in found if one_label is not None or port]
         overrides = [str(v) for k, v in pairs or () if str(k).strip().lower() in OVERRIDE_HEADERS]
-        if does := judge(verb, path, said, overrides):
+        if does := judge(verb, path, {*said, *called(pairs)}, overrides):
             own = "cred" in said or carries_session(pairs)
             changed.update({w: own or changed.get(w, False) for w in does})
         changes = changes or (why if verb.strip().upper() == "POST" else None)

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from blackwall.agentpolicy.account import carries_session
 from blackwall.agentpolicy.base import BadArgs, RuleRefused, clean_text
-from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen, hide, inspect
+from blackwall.agentpolicy.conduct import _REQUEST_LINE, Seen, concealed, hide, inspect, secrets_of
 from blackwall.agentpolicy.facts import (
     _as_sent, _connect, _engine, _fact, _fact_from_text, _full_url, _hops, _split_breaks, _url_target, account_change,
 )
@@ -132,9 +132,9 @@ def name_refusal(tool: str, m, facts: list[dict]) -> Optional[str]:
     return next((why for f in seen.values() if (why := _names(f, m))), None)
 
 
-def _line_note(line: str) -> str:
+def _line_note(line: str, named) -> str:
     from blackwall import approvalview
-    shown = approvalview._visible(redact(approvalview._mask_line(line), 1000))
+    shown = approvalview._visible(redact(approvalview._mask_line(line, named), 1000))
     return f"request line as sent{' (cut)' if len(line) > 1000 else ''}: {shown}"
 
 
@@ -166,8 +166,6 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
             raise BadArgs(f"invalid request line: {clean_text(line, 100)!r} (expected 'METHOD target [HTTP/x]')")
         why = ["sent byte for byte (verbatim path): " + "; ".join(list(dict.fromkeys(map(_reason, plan["reasons"])))[:4])]
         target = rawrequest.line_target(line)
-        if line.split(" ") != [parts[0].upper(), target, "HTTP/1.1"]:        # the card's title does not say it
-            why.append(_line_note(line))
         # the verbatim path never follows redirects, but the text can carry more than one request (pipelined
         # in the body or after a zero Content-Length): charge every request line found in it, and every place where one
         # can begin when it is not clear where the body ends
@@ -182,6 +180,8 @@ def _plan_send_request(m) -> tuple[int, list[dict], dict]:
                      # every line as it is, one without a colon too
                      (_full_url(connect, target), [h.partition(":")[::2] for h in lines], sent_body))
         fact["names"] = hostguard.wire_names(wire)
+        if line.split(" ") != [parts[0].upper(), target, "HTTP/1.1"]:        # the card's title does not say it
+            fact["why"] += (_line_note(line, secrets_of(fact["found"])),)
         if not hostguard._ordinary_wire(wire):
             _read_widely(fact, wire, connect)
         fact["unsafe"] = True                          # whatever the method says: the wire may carry more
@@ -237,7 +237,7 @@ def _read_widely(fact: dict, wire: bytes, connect: str) -> None:
             does += f.account
             unread = unread or f.unread
             if n:
-                lines.append(clean_text(redact(hide(approvalview.request_text(part, r, wire if decoded else b"")), 300)))
+                lines.append(clean_text(redact(hide(approvalview.request_text(part, r, wire if decoded else b""), secrets_of(f)), 300)))
     except hostguard.TooMuchPacked as exc:
         unread = unread or f"not read whole: {exc}"
     fact["found"] = found._replace(guesses=frozenset(guesses), places=tuple(dict.fromkeys(places)), unread=unread,
@@ -367,7 +367,7 @@ def _plan_race(m) -> tuple[int, list[dict], dict]:
         extras.judge(f)["adds"] = extras.notes(url, headers) + ((f"TLS SNI: {clean_text(sni, 200)}",) if sni else ())
         line = text.lstrip("\r\n").split("\n", 1)[0].strip()
         if not single_packet and re.search(r"[ \t]HTTP/1\.[02-9]$", line):        # the card's title does not say it
-            f["adds"] += (_line_note(line),)
+            f["adds"] += (_line_note(line, secrets_of(f["found"])),)
         f["names"] = _header_names(method, path, headers) + ([("TLS SNI", sni)] if sni else [])
     cost = len(texts) * copies
     if cost > AGENT_MAX_RACE:
@@ -459,6 +459,7 @@ def _plan_raw(m) -> tuple[int, list[dict], dict]:
     sni = (m.sni or "").strip()
     facts[0]["names"] = names + ([("TLS SNI", sni)] if sni else [])
     facts[0]["wire"] = payloads
+    facts[0]["hides"] = next((n for f in facts if (n := secrets_of(f["found"])) is not concealed), concealed)       # (one card for all)
     facts[0]["adds"] = tuple(a for a in (
         "raw bytes: what is left of them on a shared server can be put in front of another user's request",
         f"{len(found)} requests can be read in these bytes" if len(found) > 1 else "",

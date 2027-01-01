@@ -135,6 +135,8 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
         out, unsafe = [], set()
         for fid, r in scriptrun.planned(proof, rows):
             out.append(one := derived(r, r["_label"], fid))
+            if r["_label"] == scriptrun.AFTER:          # (the browser brings the cookies, the row shows none)
+                one[1]["account"] = agentpolicy.account_change(one[1]["found"], (), True)
             unsafe |= {fid} if one[1]["unsafe"] else set()
             per[fid if r["id"] > 0 else -fid] = one
         return {"cost": sum(c for c, _f in out), "facts": [f for _c, f in out], "unsafe_ids": sorted(unsafe),

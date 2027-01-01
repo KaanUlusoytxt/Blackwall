@@ -413,10 +413,12 @@ async def _attack(job_id: str) -> None:
                                                   "request not sent")
                     if job["agent"] and job["recursive"]:               # the policy judged only the first payload
                         fact = agentpolicy._fact_from_text(concrete, f"{job['scheme']}://{job['host']}:{job['port']}")
-                        does = agentpolicy.account_change(fact["found"], fact["raw"][1], job["adds_session"])
-                        if job["allow_account"] is not None and not job["allow_account"].issuperset(does):
-                            raise PermissionError(f"agent policy: with this recursive grep payload the request {' and '.join(does)}, and "
-                                                  "this call was not approved for that; request not sent")
+                        if job["allow_account"] is not None:            # (the jar's cookies for this address, as they are now)
+                            adds = agentpolicy._Extras("intruder", job["use_jar"]).session(fact["raw"][0])
+                            does = agentpolicy.account_change(fact["found"], fact["raw"][1], adds)
+                            if not job["allow_account"].issuperset(does):
+                                raise PermissionError(f"agent policy: with this recursive grep payload the request {' and '.join(does)}, and "
+                                                      "this call was not approved for that; request not sent")
                         if job["allow_internal"] is not None and \
                                 not job["allow_internal"].issuperset([*agentpolicy.internal([fact]), fact["found"].unread]):
                             raise PermissionError("agent policy: a recursive grep payload points the target at an internal "
@@ -666,7 +668,7 @@ async def api_intruder_start(cfg: IntruderStart):
         hostguard.permit(cfg.allow_foreign_host)
         _intruder_template_names(cfg, segments, defaults)
     allow_unsafe, allow_internal = True, None           # None: any; else the internal addresses the call was judged with
-    allow_account, adds_session = None, False           # ... and what it does to the account of its session
+    allow_account = None                                # ... and what it does to the account of its session
     if is_agent:       # the policy's own plan: unsafe facts there mean the unsafe_method category was decided
         try:
             facts = agentpolicy._plan_intruder(cfg)[1]
@@ -675,7 +677,6 @@ async def api_intruder_start(cfg: IntruderStart):
                 allow_internal = {*agentpolicy.internal(facts), None, *(f["found"].unread for f in facts)}
             if recursive and agentpolicy.policy()["approval"]["account_change"] != "allow":
                 allow_account = {what for f in facts for what in f["account"]}
-                adds_session = agentpolicy._Extras("intruder", cfg.use_jar).session(facts[0]["raw"][0])
         except agentpolicy.BadArgs as exc:
             raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
@@ -695,7 +696,6 @@ async def api_intruder_start(cfg: IntruderStart):
         "allow_unsafe": allow_unsafe,
         "allow_internal": allow_internal,
         "allow_account": allow_account,
-        "adds_session": adds_session,
         "last_extract": None,
         "stopped": None,
         "delay_ms": max(0, min(cfg.delay_ms, 600_000)),
