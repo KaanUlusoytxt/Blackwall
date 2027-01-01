@@ -353,6 +353,15 @@ def test_a_page_that_only_another_cookie_changes_shows_no_login(lab):
     assert r.status_code == 400 and "the same page without the session" in r.json()["detail"], r.text
 
 
+def test_the_broken_login_is_nobodys():
+    h = [["Cookie", f"lang=en; cur=TRY; sid={ALICE}"], ["Authorization", f"Bearer {TOKEN}"], ["X-CSRF-Token", "c5rfA1b2C3d4"], ["Accept", "a1"]]
+    got = dict(hunt_login._broken(accounts.Account("A", {"id": 1, "url": "http://t.example.test/a", "req_headers": json.dumps(h)})))
+    assert got["Cookie"].startswith("lang=en; cur=TRY; sid=x") and ALICE not in got["Cookie"] and got["Cookie"].count("%") == ALICE.count("%")
+    assert got["Authorization"].startswith("Bearer x") and TOKEN not in got["Authorization"]
+    assert got["X-CSRF-Token"] == "c5rfA1b2C3d4" and got["Accept"] == "a1"
+    assert hunt_login._other("1001") == "x2112"         # (not the number of somebody else)
+
+
 def test_an_ended_session_that_has_a_page_of_its_own_does_not_start(lab):
     alive = {"on": True}
     lab.site.pages["/box"] = lambda req: Srv.reply(b"", "302 Found", "Location: /login\r\n") if not lab.site.sid(req) else Srv.reply(

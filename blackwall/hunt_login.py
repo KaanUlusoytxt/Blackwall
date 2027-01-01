@@ -191,15 +191,23 @@ def _get(a: Account, headers: list) -> dict:
     return eng.api_repeater_send(planning.request_of({**a.row, "req_headers": json.dumps(headers)}, CHECK_TIMEOUT_S))
 
 
+_NEXT = str.maketrans("0123456789abcdefABCDEF", "1234567890bcdefaBCDEFA")
+
+
+def _other(value: str) -> str:
+    """A value that nobody has: of the same make, without the old one in it, and (the x) never the number of another user."""
+    return "x" + re.sub(r"%[0-9A-Fa-f]{2}|[0-9A-Fa-f]", lambda m: m[0] if m[0][0] == "%" else m[0].translate(_NEXT), value)
+
+
 def _broken(a: Account) -> list[tuple[str, str]]:
     """The headers of its request with another value in place of each login. The rest (language, currency, consent) stays, or the
     page would change for another reason than the login."""
     out = []
     for k, v in a.renewed(a.url, a.headers):
         if k.lower() == "cookie":
-            v = "; ".join(f"{n}={'x' if n in a.telling else ''}{c}" for n, c in _cookies(v))
+            v = "; ".join(f"{n}={_other(c) if n in a.telling else c}" for n, c in _cookies(v))
         elif k.lower() in a.other and not _csrf(k):
-            v = v.removesuffix(_bare(v)) + "x" + _bare(v)
+            v = v.removesuffix(_bare(v)) + _other(_bare(v))
         out.append((k, v))
     return out
 
