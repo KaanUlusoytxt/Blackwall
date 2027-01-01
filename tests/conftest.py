@@ -240,8 +240,9 @@ def pytest_collection_modifyitems(items):
 
 @pytest.fixture(scope="module", autouse=True)
 def _module_leaves_no_state():
-    """A module's config changes (scope!), minted agent tokens and findings (a token may have 100) end with it, so any
-    subset of the test files passes in any order (the suite can be split and run in parallel)."""
+    """A module's config changes (scope!), minted agent tokens, findings (a token may have 100), cookie jar and the
+    requests of pages in the headless browser end with it, so any subset of the test files passes in any order (the suite can
+    be split and run in parallel)."""
     from blackwall import config, db, security
     before = dict(config.load())
     yield
@@ -250,7 +251,10 @@ def _module_leaves_no_state():
         security.revoke_minted(t["id"])
     conn = db.connect()
     try:
-        conn.execute("DELETE FROM agent_findings")
+        made = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}      # (some modules need no database)
+        for table, which in (("agent_findings", "1"), ("cookie_jar", "1"), ("flows", "source='agent-page'")):
+            if table in made:
+                conn.execute(f"DELETE FROM {table} WHERE {which}")
         conn.commit()
     finally:
         conn.close()
