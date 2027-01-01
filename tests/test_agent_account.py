@@ -325,6 +325,13 @@ def test_a_payload_from_an_answer_does_not_log_out(agent, scope):  # noqa: F811
     r = _intruder(agent, scope, text.format(""), [], **spec)           # no session to lose
     _finished(agent, f"/api/intruder/status/{r.json()['job_id']}")
     assert len(scope.requests) == 4
+    _jar([], [("session", "JARVALUE")])
+    conn = db.connect()
+    conn.execute("UPDATE cookie_jar SET path = '/app'")
+    conn.close()
+    r = _intruder(agent, scope, text.format("").replace("/?", "/app/?"), [], use_jar=True, **spec)
+    _finished(agent, f"/api/intruder/status/{r.json()['job_id']}")
+    assert len(scope.requests) == 5 and b"JARVALUE" in scope.requests[-1]
 
 
 def test_a_race_waits(agent, scope):  # noqa: F811

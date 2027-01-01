@@ -675,7 +675,7 @@ async def api_intruder_start(cfg: IntruderStart):
                 allow_internal = {*agentpolicy.internal(facts), None, *(f["found"].unread for f in facts)}
             if recursive and agentpolicy.policy()["approval"]["account_change"] != "allow":
                 allow_account = {what for f in facts for what in f["account"]}
-                adds_session = agentpolicy._Extras("intruder", cfg.use_jar).session(facts[0]["connect"] + "/")
+                adds_session = agentpolicy._Extras("intruder", cfg.use_jar).session(facts[0]["raw"][0])
         except agentpolicy.BadArgs as exc:
             raise HTTPException(400, str(exc))
     concurrency = 1 if recursive else max(1, min(cfg.concurrency, MAX_CONCURRENCY))
