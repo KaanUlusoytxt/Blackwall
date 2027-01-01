@@ -310,6 +310,7 @@ def test_28_skip_writes_and_the_original_follow_the_same_rule(agent_api, lab):
     job = _rows(agent_api, _authz(agent_api, host="127.0.0.1", skip_writes=True))
     assert job["skipped_writes"] == 1 and {p for _m, p, _h in _H.hits} == {"/home"}
     _H.hits = []
+    _policy(agent_api, approval={"account_change": "allow"})              # (deletes an account: a category of its own)
     row = _rows(agent_api, _authz(agent_api, flow_ids=[fid]))["rows"][0]
     assert row["orig_source"] == "history" and len(_H.hits) == 2              # not re-sent as the privileged user
 

@@ -509,7 +509,8 @@ def test_every_test_gets_the_same_host_names_for_its_own_port_only(tmp_path):
 
 def test_only_these_approvals_are_given_in_advance():
     from blackwall import agentpolicy
-    assert r.APPROVALS == {"unsafe_methods": "allow", "race": "allow", "raw": "allow", "password_guess": "allow", "internal_address": "allow"}
+    assert r.APPROVALS == {"unsafe_methods": "allow", "race": "allow", "raw": "allow", "password_guess": "allow", "internal_address": "allow",
+                           "account_change": "allow"}
     assert set(r.APPROVALS) <= set(agentpolicy.DEFAULT_POLICY["approval"])
 
 

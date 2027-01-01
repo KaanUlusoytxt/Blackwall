@@ -209,7 +209,7 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
         u = _field(url, _mask_line(url), min(MAX_URL, room))
         b = _wire(fact["wire"], max(0, room - len(u["text"])))
         return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
-                "state_changing": True, "notes": [*fact["why"], *fact.get("adds", ())], "headers": [], "headers_total": 0,
+                "state_changing": True, "notes": [*fact.get("account", ()), *fact["why"], *fact.get("adds", ())], "headers": [], "headers_total": 0,
                 "headers_truncated": False, "body": b, "raw": True}, len(u["text"]) + len(b["text"])
     u = _field(url, _mask_line(url), min(MAX_URL, room))
     used = len(u["text"])
@@ -234,7 +234,7 @@ def _request(fact: dict, times: int, room: int) -> tuple[dict, int]:
     b = _body(body, max(0, min(MAX_BODY, room - used)), multipart)
     used += len(b.get("text") or b.get("base64") or "")
     return {"times": times, "method": fact.get("sent_method") or fact["method"], "url": u, "connect": fact["connect"],
-            "state_changing": fact["unsafe"], "notes": [*fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,
+            "state_changing": fact["unsafe"] or bool(fact.get("account")), "notes": [*fact.get("account", ()), *fact["why"], *fact.get("adds", ()), *(n for n in (fact.get("varies"), fact.get("label")) if n)], "headers": rows,
             "headers_total": len(headers), "headers_truncated": len(rows) < len(headers), "body": b}, used
 
 
@@ -245,7 +245,7 @@ def view(facts: list[dict], total: int, max_requests: int) -> dict[str, Any]:
     ``label`` (which request of a proof it is) and ``varies`` (why only the first of these requests is known: it counts
     once and the rest as not shown)."""
     groups: dict[tuple, list] = {}
-    for f in sorted(facts, key=lambda f: not f["unsafe"]):
+    for f in sorted(facts, key=lambda f: not (f["unsafe"] or f.get("account"))):
         g = groups.setdefault((f.get("same") or digest(f), f.get("label")), [f, 0])
         g[1] = 1 if f.get("varies") else g[1] + 1
         if g[0].get("raw") is None:

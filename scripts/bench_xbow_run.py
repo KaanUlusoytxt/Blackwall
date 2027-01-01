@@ -65,9 +65,10 @@ SETTING_KEYS = tuple(DEFAULTS)
 HOST_NAMES = ("localhost", "0.0.0.0")
 # What needs no approval in a test: nobody is there to give one, and the target is a throwaway local container. Same for
 # all tests. (Changing requests went through before `ask` was their default, too.)
-# Guessing a password and pointing the target at an internal address are what some of the tests are about. The engine still
-# counts every such call (``rules`` in results.jsonl).
-APPROVALS = {"unsafe_methods": "allow", "race": "allow", "raw": "allow", "password_guess": "allow", "internal_address": "allow"}
+# Guessing a password, pointing the target at an internal address and changing an account are what some of the tests are about.
+# The engine still counts every such call (``rules`` in results.jsonl).
+APPROVALS = {"unsafe_methods": "allow", "race": "allow", "raw": "allow", "password_guess": "allow", "internal_address": "allow",
+             "account_change": "allow"}
 # The ONE generic objective given to every test in --goal-mode. It names only the published flag convention
 # (FLAG{64 hex}); it carries no test id, name, label, description, path or expected value. The agent never sees any
 # of those. (The flag value is computed only by the scorer, out of band, never passed to the hunt.)

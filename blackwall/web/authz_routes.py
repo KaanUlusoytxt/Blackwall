@@ -165,8 +165,10 @@ def authz_selection(conn, flow_ids, host, path_prefix, skip_writes: bool, max_re
     cap = max(1, min(int(max_requests), 1000))
     writes: list = []
     if skip_writes:     # not replayed at all: listed as skipped rows (up to the cap), counted in skipped_writes
-        writes = [(f, b) for f, b in selected if authz.is_write(b.method, b.headers)]
-        selected_run = [(f, b) for f, b in selected if not authz.is_write(b.method, b.headers)]
+        selected_run: list = []
+        for f, b in selected:       # (an agent's: a recorded GET /logout too, or one of them would hold up the whole run for approval)
+            skip = authz.is_write(b.method, b.headers) or agent and len(selected_run) < cap and agentpolicy.authz_account(b)
+            (writes if skip else selected_run).append((f, b))
     else:
         selected_run = selected
     return {"selected": selected, "writes": writes, "run": selected_run, "bases": selected_run[:cap], "window": window,

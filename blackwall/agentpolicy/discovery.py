@@ -10,7 +10,7 @@ from blackwall.agentpolicy.conduct import Seen, internal, over_limit
 from blackwall.agentpolicy.facts import _engine, _fact, _url_target
 from blackwall.agentpolicy.masking import _url_summary
 from blackwall.agentpolicy.runs import _lock, current, get_run, note
-from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS
+from blackwall.agentpolicy.send_plan import AGENT_MAX_DELAY_MS, _Extras
 
 # The rules below hold for AGENT callers only (a human's crawl / discovery is unchanged). They are checked
 # twice: here, before anything is charged or sent (400 + audit row), and again by the engine endpoint
@@ -129,8 +129,10 @@ def page_refusal(url: str) -> Optional[str]:
         note(get_run(*cur) if cur else None, [OUT_OF_SCOPE], "refused")
         return OUT_OF_SCOPE
     found, appr = fact["found"], policy()["approval"]
+    if found.account or found.unread:
+        _Extras("crawler", None, plugins_run=False).judge(fact)
     cats = ["unsafe_method"] * fact["unsafe"] + ["password_guess"] * bool(found.unread)
-    cats += ["internal_address"] * bool(found.unread or internal([fact]))
+    cats += ["internal_address"] * bool(found.unread or internal([fact])) + ["account_change"] * bool(fact["account"])
     run = get_run(*cur) if cur else None
     with _lock:
         now = time.time()

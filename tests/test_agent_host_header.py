@@ -978,7 +978,7 @@ def test_a_request_behind_the_body_of_an_inner_request_is_judged(tool):
     "GET /b HTTP/1.1\r\nX: a\x0bHost: foreign.test\r\n\r\n", "HTTP/\n" * 6000 + "GET http://foreign.test/ HTTP/1.1\r\n\r\n"])
 def test_its_name_must_be_in_the_scope(hlab, behind):
     from test_agent_policy_review import _set_policy
-    _set_policy(hlab.api, approval={k: "allow" for k in ("unsafe_methods", "password_guess", "internal_address", "race")})
+    _set_policy(hlab.api, approval={k: "allow" for k in ("unsafe_methods", "password_guess", "internal_address", "account_change", "race")})
     body = INNER + behind
     r = hlab.api.post("/api/repeater/send", json=_call(body, url=hlab.url, headers=[]))
     assert r.status_code == 403 or "Blocked by Blackwall" in (r.json().get("error") or ""), r.text

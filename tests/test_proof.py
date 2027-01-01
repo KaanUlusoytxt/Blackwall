@@ -1715,6 +1715,7 @@ def test_the_check_must_be_a_plain_read_on_the_findings_host(agent_api, sscope):
 
 def test_a_check_that_is_unsafe_by_override_header_is_a_candidate(agent_api, sscope):
     x, k, chk, rs, p = _mass(agent_api, sscope)
+    agent_api.human.post("/api/agent/policy", json={"approval": {"account_change": "allow"}})
     ov = _flow(agent_api, sscope, "/profile", "GET", ALICE + [["X-HTTP-Method-Override", "DELETE"]])
     r = _srec(agent_api, sscope, [x], p | {"check_flow_id": ov})
     assert r["status"] == "candidate" and "not a plain read" in r["proof_result"]["reason"]

@@ -325,7 +325,7 @@ def crawl(
     scope (a link to another host is never followed); no browser crawler and no POST form is ever submitted;
     links matching the default exclusion (logout, sign-out, sign-off, delete, remove, destroy, deactivate,
     unsubscribe, close-account) are never fetched, nor is a found URL for which send_request would need an
-    approval (an internal address in a parameter, too many passwords: skipped_by_policy counts them) (your
+    approval (an internal address in a parameter, too many passwords, a logout with a session: skipped_by_policy counts them) (your
     ``exclude`` terms are added to it, never replace it); max_pages is at most 300 (more is refused). Budget:
     max_pages (+1 for robots.txt) is charged up front; the call is refused before anything is sent when the
     budget cannot cover it.

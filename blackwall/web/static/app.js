@@ -5355,7 +5355,7 @@ $("#h1-download").onclick = () => {
 
 // ---- Agent policy: budget, approvals, audit -------------------------------------------
 const AG_MODES = ["allow", "ask", "deny"];
-const AG_CATS = ["large_job", "unsafe_methods", "race", "raw", "exploit_write", "foreign_host", "password_guess", "internal_address"];
+const AG_CATS = ["large_job", "unsafe_methods", "race", "raw", "exploit_write", "foreign_host", "password_guess", "internal_address", "account_change"];
 for (const k of AG_CATS) {
   $("#ag-" + k).innerHTML = AG_MODES.map((m) => `<option value="${m}" data-i18n="ag.m.${m}">${escapeHtml(t("ag.m." + m))}</option>`).join("");
 }
@@ -5660,6 +5660,10 @@ const AG_NOTES = [
   [/^file_read proof: reads (.+)$/, "ag.n.frRead"],
   [/^script_run proof: stores ([^]*)$/, "ag.n.srStore"], [/^script_run proof: opens the page in an empty browser, ([^]*)$/, "ag.n.srOpen"],
   [/^script_run proof: opens the page once more with the session of the flow, when the payload did not run without it$/, "ag.n.srAgain"],
+  [/^ends the session it carries \(logout\)$/, "ag.n.acLogout"], [/^changes the password of the session's account$/, "ag.n.acPassword"],
+  [/^changes the e-mail address of the session's account$/, "ag.n.acEmail"], [/^changes the phone number of the session's account$/, "ag.n.acPhone"],
+  [/^changes or turns off the two-step login of the session's account$/, "ag.n.acTwoStep"], [/^deletes, closes or disables an account$/, "ag.n.acClose"],
+  [/^was not read whole: it could change the session's account$/, "ag.n.acUnread"],
   [/^bytes that are not text: what they say to the server is not known$/, "ag.n.rawUnread"],
   [/^starts in the middle of a line: a server that ends the request before it there reads it$/, "ag.n.rawGlued"],
   [/^only seen after decoding the body$/, "ag.n.rawDecoded"],

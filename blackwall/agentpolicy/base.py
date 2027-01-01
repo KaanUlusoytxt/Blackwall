@@ -29,6 +29,8 @@ CATEGORIES = {
     "password_guess": ("password_guess", "many different passwords, PINs or one-time codes tried at one login"),
     "internal_address": ("internal_address", "request that points the target at an internal address (loopback, private "
                                              "network, cloud metadata)"),
+    "account_change": ("account_change", "request that can cost the account of its own session: logout, another password, e-mail address, "
+                                         "phone number or two-step login, closing it"),
 }
 OUT_OF_SCOPE = "out_of_scope"           # counted beside the categories (``runs.note``); no setting opens it
 UNSAFE_METHODS = {"DELETE", "PUT", "PATCH"}
@@ -37,7 +39,7 @@ DEFAULT_POLICY: dict = {
     "budget": {"max_requests": 5000, "max_duration_s": 7200, "max_concurrent_jobs": 4},   # 0 = unlimited
     "approval": {"large_job": "ask", "large_job_threshold": 1000, "unsafe_methods": "ask",
                  "race": "ask", "raw": "ask", "exploit_write": "allow", "foreign_host": "allow",
-                 "password_guess": "ask", "password_guess_threshold": 20, "internal_address": "ask"},
+                 "password_guess": "ask", "password_guess_threshold": 20, "internal_address": "ask", "account_change": "ask"},
 }
 
 

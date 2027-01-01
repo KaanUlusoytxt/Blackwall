@@ -9,7 +9,7 @@ from blackwall.agentpolicy.authz_plan import _plan_authz
 from blackwall.agentpolicy.base import BadArgs, clean_text, policy
 from blackwall.agentpolicy.conduct import handed, internal
 from blackwall.agentpolicy.discovery import _plan_target
-from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target
+from blackwall.agentpolicy.facts import _as_sent, _fact, _hops, _read_model, _render, _url_target, account_change, changing
 from blackwall.agentpolicy.masking import _url_summary, redact
 from blackwall.agentpolicy.routes import _JOB_TOOLS
 from blackwall.agentpolicy.send_plan import _Extras, _plan_intruder, _plan_race, _plan_raw, _plan_send_request, name_refusal
@@ -121,9 +121,10 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
                  for u in (f"{s}://{h}/" for h in f["entries"][:20] for s in f["schemes"])]
     elif tool in ("crawl", "discover_content"):
         cost, summ, planned = _plan_target(tool, m, b)
-        shown = [f for f in planned if f["found"].guesses or f["found"].unread or f["found"].places[1:]][:20]     # what there is to judge
-        shown = shown or (planned[:1] if internal(planned[:1]) else [])
         extras = _Extras("crawler" if tool == "crawl" else "discovery", None)
+        planned = [extras.judge(f) for f in planned]
+        shown = [f for f in planned if f["found"].guesses or f["found"].unread or f["found"].places[1:] or f["account"]]     # what there is to judge
+        shown = sorted(shown, key=lambda f: not f["account"])[:20] or (planned[:1] if internal(planned[:1]) else [])
         names = [clean_text(k, 60) for k, _ in config.active_headers(extras.cfg)]
         detail = [f"  + {n}" for n in extras.notes(str(b.get("start_url") or b.get("base_url") or "").strip(), ())
                   + ((f"global headers are added: {', '.join(names)}",) if names else ())]
@@ -143,6 +144,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {"url": _url_summary(b.get("url") or ""), "session": b.get("name")}
         if cost:
             shown = [_fact("GET", "", _url_target(b["url"]), 0, (), raw=(b["url"], [], b""))]
+            shown[0]["account"] = account_change(shown[0]["found"], (), True)          # (the window keeps its cookies)
         if b.get("session_from_flow_id") is not None:     # the flow id only, never its cookies
             summ["session_from_flow_id"] = b["session_from_flow_id"]
     elif tool == "browse_page":
@@ -181,7 +183,7 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {}
     if facts is not None:
         detail, counts = _render(facts)
-        lines_ = list(dict.fromkeys(f"{f['line']} -> {f['connect']}" for f in sorted(facts, key=lambda f: not f["unsafe"])))
+        lines_ = list(dict.fromkeys(f"{f['line']} -> {f['connect']}" for f in sorted(facts, key=lambda f: not (f["unsafe"] or f["account"]))))
         summ = {**summ, **counts, "request_lines": lines_[:5]}
         if counts["unsafe_requests"]:
             cats.append("unsafe_method")
@@ -191,6 +193,9 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         summ = {**summ, "allow_foreign_host": True}
     # what the requests themselves do (``conduct``); a probe and the exploit server carry nothing to the target
     conduct = facts if facts is not None else shown if tool == "run_authz" or tool.startswith("browser_") else planned
+    if tool == "run_authz":
+        extras = _Extras(tool, False)
+        conduct = shown = [extras.judge(f) for f in shown]
     if any(f["found"].unread for f in conduct or ()):
         cats += ["password_guess", "internal_address"]
     guesses = frozenset().union(*(f["found"].guesses for f in conduct or ()))         # judged with the earlier ones (``_decide``)
@@ -198,6 +203,11 @@ def _describe(tool: str, method: str, path: str, query: str, body: bytes) -> dic
         cats.append("internal_address")
         detail = [f"INTERNAL ADDRESS: {'; '.join(inside[:20])}" + (f" and {len(inside) - 20} more" if len(inside) > 20 else ""),
                   *detail]
+    does, kinds = changing(f for f in conduct or () if f.get("account"))
+    if does:
+        cats.append("account_change")
+        summ = {**summ, "account_change": kinds}
+        detail = [f"ACCOUNT CHANGE: {'; '.join(does[:20])}" + (f" and {len(does) - 20} more" if len(does) > 20 else ""), *detail]
     cats = list(dict.fromkeys(cats))
     thr = policy()["approval"]["large_job_threshold"]
     if tool in ("run_intruder", "run_authz", "probe_hosts") and cost > thr:
