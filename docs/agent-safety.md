@@ -459,14 +459,21 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
   with it. Give the option twice for two accounts (access tests between users). **Use test accounts only:** the agent can change
   and delete what the account can, and the pages it reads go to the model.
   - **Which request.** A `GET` without a body, to the scheme, host and port of the hunt's URL, of a page that only a logged-in
-    user gets (the account page). Before the run the engine sends it with the session and without one. When the two answers are
-    the same page (changing tokens and numbers aside), when the first is a login page, a redirect, an error or no longer the
-    recorded page, or when this cannot be told, the hunt does not start (exit 125) and says what to choose. Two accounts
-    must be two different logins. These 2 or 3 requests per account count against the budget.
+    user gets (the account page). Before the run the engine sends it with the session and with a broken one: the same request
+    with another value in place of each login and everything else (language, currency, consent) as it was. When the two answers
+    are the same page (changing tokens and numbers aside), when the first is a login page, a redirect, an error or no longer the
+    recorded page, or when this cannot be told, the hunt does not start (exit 125) and says what to choose. A small part of a
+    large page is enough when it says the same each time it is asked for. The login is a cookie, `Authorization`, or, when the
+    request has neither, a header such as `X-Auth-Token` or `X-Api-Key`.
+  - **Two accounts** must be two users. Each page is also asked for with the other session: when neither says anything that the
+    other user is not shown, they are taken for one user, or the pages do not say who is logged in, and the hunt does not start.
+    When a request logs an account in as the other one (a link that logs in), that new session is dropped. On a site that was
+    seen to renew its logins this is noticed only when the engine next asks for the account's page.
+    All this is 2 to 8 requests per account, from the budget.
   - **Where it can be used.** `session_from_flow_id` in `send_request`, `run_race`, `run_intruder`, `browse_page`, `crawl` and
     `discover_content`, `low_from_flow_id` / `priv_from_flow_id` in `run_authz`; `send_raw` has no such parameter. It goes to its
-    own scheme, host and port only: a page, a redirect or a payload that leads to another port or host is sent without it, or
-    not at all. What would cost the account waits for you ([`account_change`](#conduct-rules)). Outside a hunt `run_intruder`,
+    own scheme, host and port only: a page, a redirect or a payload that leads to another port or host is sent without it (its
+    CSRF and token headers too), or not at all. What would cost the account waits for you ([`account_change`](#conduct-rules)). Outside a hunt `run_intruder`,
     `crawl` and `discover_content` refuse the parameter.
   - **A cookie of the agent's own** goes next to the session: in a hunt, a typed `Cookie: TrackingId=x'` keeps the account's other
     cookies, which the engine adds behind it; a name that is typed wins. So one cookie can be tested, and proven, behind a
@@ -474,13 +481,22 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     `Cookie` header stays the whole one.)
   - **Nothing else of yours.** In every hunt, also one without `--session`, the engine takes a session only from the accounts'
     requests and from requests the run sent itself, in all these tools and for a retest.
-    `run_authz` replays a request of yours only with `priv_from_flow_id` in place of its recorded session. Your cookie jar,
-    session rules and login macros, and the shared browser windows are closed to it, and `get_flow` and the History search show
-    the session headers and cookies of your requests as `«hidden»`. Other agent tokens are not affected.
-  - **The values stay in the engine.** The agent, its process in the cage and the run directory get names and numbers only. The
+    `run_authz` replays a request of yours only with the account it was made with or with `priv_from_flow_id` in place of its
+    recorded session, without the headers that are hidden from the agent, and not at all when its URL or body holds such a value
+    or a password (the row says so in `skipped`). Your cookie jar, session rules and login macros, and the shared browser windows
+    are closed to it. Your requests are shown with `«hidden»` in place of the values of session headers and cookies, wherever
+    these stand, and of tokens in URLs, bodies and WebSocket messages that are named as one (`token`, `session`, `sid`, `jwt`,
+    `auth`). Other agent tokens are not affected.
+  - **The values are not shown.** The agent, its process in the cage and the run directory get names and numbers only. The
     engine puts the headers on the request, and replaces every value the account has or had in what it answers, and in the audit
-    log, by `«session A»`. `run.json` and `result.json` have `sessions` (name, flow id, and `state` at the end of the run with
+    log, by `«session A»`. What the agent searches, matches or compares (the History filters, `grep`, `enforce_regex`, a proof's
+    marker, the goal) is the text as it is shown, so that asking often does not tell a value either. Where an answer was cut
+    (`206`, `truncated`), a part of a value from 8 characters is replaced too. `run.json` and `result.json` have `sessions` (name, flow id, and `state` at the end of the run with
     its time), `report.md` a line for each account. History keeps what was sent.
+  - **A CSRF token can be written back.** It is shown as `«session A csrf_token»` (the name of its cookie or header), and when
+    the agent writes that into the query, body or a header of a request with the session of A, the engine sends the value: a form
+    whose field must repeat a cookie works. Only for names that say CSRF / XSRF, never for a login, another account or another
+    origin; such a request is refused. History keeps what was sent.
   - **Renewed cookies.** When the site sets new cookies in an answer to the account's own session, the account uses them from
     then on, in memory, until the run ends; the recorded request and your cookie jar do not change. New login cookies are
     used at once only after a plain page view of a site that was seen to renew them. In all other cases (after a change, an
@@ -508,10 +524,11 @@ blackwall hunt https://target.example/ [--provider NAME] [--model claude-sonnet-
     out of date or because two of its requests have different session cookies, and so can a longer `run_authz`, which takes its
     sessions once. A token renewed in a page or a JSON answer is not followed, only cookies and a CSRF header that repeats one.
     XSS that only a logged-in user sees is not proven in the browser (`script_run` opens the page without a session).
-  - **Not recognised**, so the agent could read it: a session value the site repeats in another encoding (base64, reversed), a
-    script in `browse_page` that changes `document.cookie` before it returns it, a session value that is only a short number
-    or an address (hidden in headers, not in pages), and tokens of your own traffic that stand only in URLs, bodies or
-    WebSocket messages. Global headers you set in Blackwall go on a hunt's requests too.
+  - **Not shown is not "cannot be found out".** The agent can still get at a value that the site repeats in another encoding
+    (base64, reversed) or cut by a parameter of its own, or that a script in `browse_page` changes or cuts before it returns it.
+    A value that reads like ordinary text (a word, a date, a number, a path, an address, under 8 characters) is hidden in headers
+    only, or pages would be unreadable; a token of yours under another name in a URL or body is not recognised. Use test
+    accounts. Global headers you set in Blackwall go on a hunt's requests too.
 - **Crawl and content discovery** stay on the start URL's host name, also when your scope holds more hosts: links, forms,
   `<base>`, redirects and `robots.txt` paths that lead elsewhere are not requested. As for every tool, the scope is about
   the host: a link to **another port** of it is followed. The crawler never opens links that look like logout, sign-off,

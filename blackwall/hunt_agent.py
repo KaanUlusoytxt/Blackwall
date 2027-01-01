@@ -273,6 +273,8 @@ The operator logged in for you: the task names each account and the number of a 
 - A Cookie header of your own goes next to the session: {"Cookie": "TrackingId=x'"} tests that one cookie while logged in.
 - Start with what only a logged-in user sees: crawl with the session from the page of the account's request, then
   get_sitemap. Most of what matters is there; then look at what the same pages give without a session.
+- "\u00absession A csrf_token\u00bb" in a page or header is a CSRF token of account A that you are not shown. Write it back just like
+  that where the request needs it, together with session_from_flow_id of A: the engine sends the real value.
 - Two accounts: look at B's own pages with B's session and note the ids in them and a text that only B has. Then request
   B's object with A's session. When A gets it, that is an access bug. Proof: replay_marker with flow_id = A's request and
   owner_flow_id = B's own view. Its control is a third login that must NOT get the data: if the site lets you register,
