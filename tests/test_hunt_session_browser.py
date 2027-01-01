@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from blackwall import agentpolicy, mcp_server
+from blackwall import agentpolicy, db, mcp_server
 from test_agent_containment import Srv, _clean_history, _set_scope  # noqa: F401
 from test_hunt_session import ALICE, BOB, TEXT, _agent, bound, lab  # noqa: F401
 from test_hunt_session_hidden import _send
@@ -123,6 +123,11 @@ def test_a_link_that_the_user_had_seen_too_is_in_the_map(lab):
         assert "/deep" not in nodes(h.c)
         _send(lab, "/index", None)
         assert "/deep" in nodes(h.c)
+    conn = db.connect()                     # (also when the request that had it first is deleted)
+    conn.execute("DELETE FROM flows WHERE owner IS NULL")
+    conn.commit()
+    conn.close()
+    assert "/deep" in nodes(h.c)
 
 
 @pytest.mark.parametrize("size, text", [("11", "<p>here: «session A»"), ("12", "")])
@@ -157,3 +162,27 @@ def test_a_race_knows_a_value_that_is_cut(lab, how):
     assert r["samples"][0]["resp_body"]["text"].endswith("«session A»"), r["samples"][0]["resp_body"]["text"][-60:]
     assert h.c.get(f"/api/flows/{r['samples'][0]['id']}").json()["resp_body"]["text"].endswith("«session A»")
     assert not any(ALICE[:8] in g or ALICE[12:20] in g for g in h.got) and not any(x["response_base64"] for x in r["results"])
+
+
+@pytest.mark.parametrize("extra", ["X-Api-Key", "csrftoken", "device_id"])
+def test_what_the_engine_adds_to_another_login_does_not_make_it_the_account(lab, extra):
+    """Only A is given; the run has two users of its own. The key that the site asks of everybody, or another cookie of A, goes with them."""
+    mara, nils, value = "aa11223344556677bb8899", "cc99887766554433dd2211", "Zk3v9Q1xT7mN2bV5cX8a"
+    lab.site.who |= {mara: "mara", nils: "nils"}
+
+    def page(*see):
+        def answer(req):
+            who = lab.site.who.get(lab.site.sid(req))
+            if not who or value.encode() not in req:
+                return Srv.reply(b"", "302 Found", "Location: /login\r\n")
+            return Srv.reply(f"<p>Account of {who}</p><p>{NOTE if who in see else 'no such order'}</p>".encode(), extra="Content-Type: text/html\r\n")
+        return answer
+    lab.site.pages |= {"/account": page(), "/order": page("alice", "mara"), "/orders": page("mara")}
+    a = lab.user(sid=ALICE, headers=[[extra, value]]) if extra == "X-Api-Key" else lab.user(sid=f"{ALICE}; {extra}={value}")
+    h = lab.start(a)
+    as_ = lambda sid: {"headers": [["Cookie", f"sid={sid}"]]}          # noqa: E731
+    ids = {"flow_id": _send(lab, "/order", a)["id"], "control_flow_id": _send(lab, "/order", a, **as_(nils))["id"],
+           "owner_flow_id": _send(lab, "/orders", a, **as_(mara))["id"]}
+    r = h.c.post("/api/agent/findings", json={"title": "t", "vuln_class": "idor", "url": lab.site.origin + "/order", "evidence": "e",
+                                              "confidence": "high", "proof": {"kind": "replay_marker", "marker": NOTE} | ids}).json()
+    assert r.get("status") == "proven", r

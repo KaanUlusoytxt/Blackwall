@@ -333,8 +333,8 @@ def _discovered(conn, flow_ok: Optional[Callable[[Optional[dict]], bool]], host:
         return list(rows)
     own = () if view is None else {r["url"] for r in conn.execute("SELECT url FROM discovered_by WHERE owner=?", (view.me,))}
     return [r for r in rows
-            if flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)
-            and (view is None or r["url"] in own or view.open(r["src_id"]))]
+            if r["url"] in own or flow_ok({"host": r["src_host"], "url": r["src_url"]} if r["src_host"] is not None else None)
+            and (view is None or view.open(r["src_id"]))]
 
 
 def sitemap(conn, host: Optional[str] = None,

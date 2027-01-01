@@ -376,10 +376,12 @@ def _whose(accounts: Iterable[Account], url: str, headers, past: bool = False) -
 
 def accounts_of(row: Any) -> set[str]:
     """The accounts of the hunt in progress that a login in this stored request belongs to, now or before, also when the agent typed
-    others next to it. (A value that two of them share tells nothing.)"""
+    others next to it. (A value that two of them share tells nothing, and neither does a key or a device cookie that the engine
+    added to another user's login: only what is the login itself counts.)"""
     headers = _pairs(json.loads(row["req_headers"] or "[]"))
     sent = {(k.lower(), v) for k, v in headers} | {c for k, v in headers if k.lower() == "cookie" for c in _cookies(v)}
-    has = {a.name: {(n, v) for n in a.telling for v in a.past[n]} | set(a.other.items()) for a in mine() or ()}
+    has = {a.name: {(n, v) for n in {n for n in a.telling if _session_name(n)} or a.telling for v in a.past[n]} | set(a.login.items())
+           for a in mine() or ()}
     return {name for name, its in has.items() if sent & its - set().union(*(x for n, x in has.items() if n != name))}
 
 
