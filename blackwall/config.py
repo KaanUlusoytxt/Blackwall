@@ -461,6 +461,9 @@ def load() -> dict:
     except Exception as exc:  # noqa: BLE001 - whatever is wrong with it, it must not open the scope
         return _unreadable(exc)
 
+    if not dir_pin_ok(CONFIG_PATH.parent):       # replaced since the look above: what was read may be from the new one
+        with _lock:
+            return _cache["data"] if _cache["data"] is not None else _closed()
     with _lock:
         _cache["mtime"] = stamp
         _cache["data"] = data

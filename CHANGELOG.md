@@ -15,6 +15,10 @@ Short notes per release; the full text of each is on the
 - `blackwall hunt` and `blackwall cage` show the engine's own reason when it gives no agent token. A hunt does not start on an engine older than the command: restart Blackwall after an update.
 - Agents: a new approval category `account_change`, "ask" by default. A request of an agent that carries a session and looks like it would cost the account of that session waits for you: a logout (`GET` too), another password, e-mail address, phone number or two-step login, deleting or disabling an account. Read by the engine from the path, field names, action parameters and GraphQL mutations of the concrete request in every tool that sends, `browse_page`, crawls, redirects and proof replays too; the approval says what it does, with the passwords masked. Logging in, signing up, opening a page and deleting ordinary content do not ask, and nothing does without a session. `run_authz` with `skip_writes` now also leaves out recorded logouts. It is a sign read from words, not a lock, and it asks for an account the agent opened itself as well: for a run without you, set it to `allow` on the Agent and approvals screen. See [docs/agent-safety.md](docs/agent-safety.md#conduct-rules).
 
+### Fixed
+
+- The config or plugin directory replaced by another one at the very moment a file in it is read: the new file's scope was taken, or its code run. It is ignored now, as it is at any other moment.
+
 ## v1.4.0 — 2026-12-31
 
 ### Added

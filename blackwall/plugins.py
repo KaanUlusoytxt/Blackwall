@@ -140,16 +140,17 @@ def _signature(enabled: list[str]) -> tuple:
 
 
 def _load_file(name: str) -> list[Plugin]:
-    if not config.dir_pin_ok(PLUGIN_DIR, "plugin"):
-        raise RuntimeError("plugin directory identity changed since startup")
     path = PLUGIN_DIR / f"{name}.py"
+    source = path.read_bytes()
+    if not config.dir_pin_ok(PLUGIN_DIR, "plugin"):        # after the read: what runs is from the directory seen at startup
+        raise RuntimeError("plugin directory identity changed since startup")
     modname = f"blackwall_plugin_{name}_{int(time.time() * 1000)}"
     spec = importlib.util.spec_from_file_location(modname, path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[modname] = module
     # Not exec_module: Python's bytecode cache knows a file by its size and the whole second it was saved in, and would
     # run the old code after a second save.
-    exec(spec.loader.source_to_code(path.read_bytes(), str(path)), module.__dict__)
+    exec(spec.loader.source_to_code(source, str(path)), module.__dict__)
     found = []
     for _n, obj in inspect.getmembers(module, inspect.isclass):
         if issubclass(obj, Plugin) and obj is not Plugin and obj.__module__ == modname:

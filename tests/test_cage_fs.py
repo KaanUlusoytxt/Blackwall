@@ -304,6 +304,28 @@ def test_config_dir_identity_change_keeps_the_last_good_config(tmp_path, monkeyp
     assert json.loads(cfg.read_text())["allowed_hosts"] == ["*"]       # untouched by us
 
 
+def test_config_dir_replaced_between_the_check_and_the_read(tmp_path, monkeypatch):
+    data = tmp_path / "share" / "bw"
+    data.mkdir(parents=True)
+    cfg = data / "blackwall_config.json"
+    monkeypatch.setattr(config, "CONFIG_PATH", cfg)
+    config._cache.update(mtime=None, data=None)
+    config.save(dict(config.load(), allowed_hosts=["good.example"], scope_enabled=True))
+    check, swapped = config.dir_pin_ok, []
+
+    def then_swap(*args):
+        ok = check(*args)
+        if not swapped:
+            swapped.append(ok)
+            (tmp_path / "share").rename(tmp_path / "share.moved")
+            data.mkdir(parents=True)
+            cfg.write_text(json.dumps({"scope_enabled": True, "allowed_hosts": ["*"]}))
+        return ok
+    monkeypatch.setattr(config, "dir_pin_ok", then_swap)
+    assert config.load()["allowed_hosts"] == ["good.example"] and swapped == [True]
+    assert config.load()["allowed_hosts"] == ["good.example"]          # (nothing of it was kept)
+
+
 def test_plugin_dir_identity_change_keeps_loaded_plugins(tmp_path, monkeypatch, caplog):
     data = tmp_path / "share" / "bw"
     pdir = data / "plugins"
@@ -326,6 +348,25 @@ def test_plugin_dir_identity_change_keeps_loaded_plugins(tmp_path, monkeypatch, 
         assert [p.id for p in plugins.current()] == ["good"]
     assert not pwned.exists()
     assert any("identity" in r.getMessage() for r in caplog.records)
+
+
+def test_plugin_dir_replaced_between_the_check_and_the_read(tmp_path, monkeypatch):
+    pdir = tmp_path / "share" / "plugins"
+    pdir.mkdir(parents=True)
+    monkeypatch.setattr(plugins, "PLUGIN_DIR", pdir)
+    assert config.dir_pin_ok(pdir, "plugin")
+    (pdir / "pwn.py").write_text("")
+    pwned, read = tmp_path / "pwned", Path.read_bytes
+
+    def swap_then_read(path):
+        (tmp_path / "share").rename(tmp_path / "share.moved")
+        pdir.mkdir(parents=True)
+        (pdir / "pwn.py").write_text(f"from blackwall.plugin_api import Plugin\nclass P(Plugin):\n    id='x'\nopen({str(pwned)!r}, 'w')\n")
+        return read(path)
+    monkeypatch.setattr(Path, "read_bytes", swap_then_read)
+    with pytest.raises(RuntimeError, match="identity changed"):
+        plugins._load_file("pwn")
+    assert not pwned.exists()
 
 
 # -- second review round -------------------------------------------------------------------------
