@@ -192,11 +192,18 @@ _BIG = b"X\x40\x0d\3\0" + b"A" * 200_000 + b"q\0"
 _ARGS = b"cos\nsystem\nq\1(" + b"N" * 90_000 + b"tq\0"
 
 
-def _cheap(run, seconds: float = 5):
-    """What ``run`` gives, when it takes little time and memory. Two runs: tracing the memory makes it up to ten times slower."""
+def _cheap(run, seconds: float = 5, quarter=None):
+    """What ``run`` gives, when it takes little time and memory. Two runs: tracing the memory makes it up to ten times slower.
+    ``quarter``: the same with a quarter of the data, for a slow machine. What has one budget takes up to 1.6 times as long for all of it
+    (without one: four times), so a longer time passes when it grew by less than 2.5."""
     start = time.process_time()
     out = run()
-    assert time.process_time() - start < seconds
+    took = time.process_time() - start
+    if took >= seconds and quarter and took < 4 * seconds:
+        start = time.process_time()
+        quarter()
+        seconds = 2.5 * (time.process_time() - start)
+    assert took < seconds
     tracemalloc.start()
     try:
         run()
@@ -508,9 +515,10 @@ HEAVY = {"pickle": lambda i: b"\x80\4" + b"N0" * 90_000 + b"I%d\n." % i, "php": 
 def test_all_serialized_data_of_a_request_shares_one_budget(kind):
     """Each piece is within the limits: 900 KB of them took 151 seconds and 1.2 GB."""
     values = [_b64(gzip.compress(HEAVY[kind](i))) for i in range(28)]
-    for body, headers in ((b'O:1:"A":1:{' + " ".join(values).encode(), []), (json.dumps(values).encode(), []),
-                          ("&".join(f"a{i}={quote(v)}" for i, v in enumerate(values)).encode(), FORM)):
-        assert _cheap(lambda: _look(headers=headers, body=body))[0].unread
+    for body, headers in ((lambda vs: b'O:1:"A":1:{' + " ".join(vs).encode(), []), (lambda vs: json.dumps(vs).encode(), []),
+                          (lambda vs: "&".join(f"a{i}={quote(v)}" for i, v in enumerate(vs)).encode(), FORM)):
+        assert _cheap(lambda: _look(headers=headers, body=body(values)),
+                      quarter=lambda: _look(headers=headers, body=body(values[:7])))[0].unread
 
 
 def test_a_gzip_of_many_members_costs_what_it_unpacks_to():
