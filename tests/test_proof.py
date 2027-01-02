@@ -366,11 +366,19 @@ def test_real_time_based_parameter_is_proven_with_sleep_d_and_sleep_2d(agent_api
     zero = _flow(agent_api, scope, "/t?q=1")
     r = _record(agent_api, scope, [one], _timing(one, two, zero), path="/t", vuln_class="sqli")
     assert r["status"] == "proven", r
-    assert len(r["proof_result"]["replay_flow_ids"]) == 9
-    s1 = _flow(agent_api, scope, "/t?sleep=1")                         # a plain numeric parameter works the same
-    s2 = _flow(agent_api, scope, "/t?sleep=2")
-    s0 = _flow(agent_api, scope, "/t?sleep=0")
-    assert _record(agent_api, scope, [s1], _timing(s1, s2, s0), path="/t")["status"] == "proven"
+    assert len(r["proof_result"]["replay_flow_ids"]) == 10             # nine and the engine's control, the bare number
+
+
+def test_a_plain_delay_parameter_is_not_a_time_based_bug(agent_api, scope):
+    s1 = _flow(agent_api, scope, "/t?x=a&sleep=1")
+    s2 = _flow(agent_api, scope, "/t?x=a&sleep=2")
+    s0 = _flow(agent_api, scope, "/t?x=a&sleep=0")
+    r = agent_api.post("/api/agent/findings", json=_finding(scope, [s1], _timing(s1, s2, s0), path="/t", vuln_class="rce"))
+    assert r.status_code == 400 and "control_flow_id" in r.json()["detail"], r.text
+    control = _flow(agent_api, scope, "/t?x=b&sleep=2")
+    r = _record(agent_api, scope, [s1], _timing(s1, s2, s0) | {"control_flow_id": control}, path="/t", vuln_class="rce")
+    assert r["status"] == "candidate" and "waits for the number itself" in r["proof_result"]["reason"], r
+    assert len(r["proof_result"]["replay_flow_ids"]) == 11
 
 
 def test_timing_delay_must_be_the_one_that_was_asked_for(agent_api, scope):
@@ -392,14 +400,14 @@ def test_timing_delay_must_be_the_one_that_was_asked_for(agent_api, scope):
 
 
 def test_timing_failures_name_the_cause(agent_api, scope):
-    a = _flow(agent_api, scope, "/nosleep?sleep=1")                     # the parameter does nothing
-    b = _flow(agent_api, scope, "/nosleep?sleep=2")
+    a = _flow(agent_api, scope, "/nosleep?sleep=SLEEP(1)")              # the parameter does nothing
+    b = _flow(agent_api, scope, "/nosleep?sleep=SLEEP(2)")
     z = _flow(agent_api, scope, "/nosleep?sleep=0")
     r = _record(agent_api, scope, [a], _timing(a, b, z), path="/nosleep")
     assert r["status"] == "candidate" and "payload not slow enough" in r["proof_result"]["reason"]
-    slow = _flow(agent_api, scope, "/t?sleep=1.5")
-    pay = _flow(agent_api, scope, "/t?sleep=1")
-    dbl = _flow(agent_api, scope, "/t?sleep=2")
+    slow = _flow(agent_api, scope, "/t?sleep=1.5&q=1")
+    pay = _flow(agent_api, scope, "/t?sleep=1.5&q=SLEEP(1)")
+    dbl = _flow(agent_api, scope, "/t?sleep=1.5&q=SLEEP(2)")
     sw = _record(agent_api, scope, [pay], _timing(pay, dbl, slow), path="/t")
     assert "baseline too slow" in sw["proof_result"]["reason"]
     for bad in (_timing(a, a, z), _timing(a, b, z, d=0.5), _timing(a, b, z, d=9), {**_timing(a, b, z), "double_flow_id": None}):
@@ -537,7 +545,7 @@ def test_a_background_verification_is_audited_when_it_ends(agent_api, scope, mon
     _wait_slot_free()
     rows = agent_api.human.get("/api/agent/audit", params={"limit": 50}).json()["audit"]
     replay = [x for x in rows if x["tool"] == "proof_replay"]
-    assert len(replay) == 1 and replay[0]["requests"] == 9 and r["id"]
+    assert len(replay) == 1 and replay[0]["requests"] == 10 and r["id"]
 
 
 def test_a_thread_that_cannot_start_frees_the_slot(agent_api, scope, monkeypatch):
@@ -557,8 +565,8 @@ def test_a_thread_that_cannot_start_frees_the_slot(agent_api, scope, monkeypatch
 
 def test_a_slow_endpoint_is_not_a_time_based_bug(agent_api, scope):
     """/report is slow whatever the parameter says."""
-    slow1 = _flow(agent_api, scope, "/report?sleep=1")
-    slow2 = _flow(agent_api, scope, "/report?sleep=2")
+    slow1 = _flow(agent_api, scope, "/report?sleep=SLEEP(1)")
+    slow2 = _flow(agent_api, scope, "/report?sleep=SLEEP(2)")
     fast = _flow(agent_api, scope, "/report?sleep=0")
     r = _record(agent_api, scope, [slow1], _timing(slow1, slow2, fast), path="/report", vuln_class="sqli")
     assert r["status"] == "candidate" and "baseline too slow" in r["proof_result"]["reason"]

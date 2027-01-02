@@ -114,7 +114,16 @@ def record_finding(
             be slower than the slowest baseline by 0.8 x d and the double by 1.6 x d, the double
             slower than the slowest payload by 0.5 x d (a fixed penalty for any odd value does not
             grow with the delay asked for), and all nine answers the same status. Timeouts and
-            errors never count.
+            errors never count. Then the engine sends the ``double_flow_id`` request with ONLY the number
+            in place of the payload (``1' AND SLEEP(6)`` becomes ``6``), twice at most: it must not wait, or
+            the page has a delay setting and no bug. So write the number into the payload itself
+            (``sleep(3)``, ``;sleep 3``). On an endpoint that deletes or changes a record, that number may be the
+            id of another one: pick another endpoint or other delays. Where the delay is a bare number, alone or behind a
+            name (``?d=3``, ``3s``, ``{"delay": 3}``, ``slow(delay: 3)``), and the payload stands elsewhere, add ``"control_flow_id": C``: the
+            ``double_flow_id`` request again, the same delay, with ONE OTHER parameter or cookie value
+            changed so that the payload has no effect (another file, a harmless cookie; never a session or a
+            token); same status, and
+            it must not wait. Anywhere else control_flow_id is refused.
           - ``differential`` (boolean-based injection ONLY): ``{"kind": "differential",
             "original_flow_id": O, "true_flow_ids": [T1, T2], "false_flow_ids": [F1, F2]}``. All five
             are the same request (same path, headers, other parameters); only ONE parameter value

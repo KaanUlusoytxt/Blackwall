@@ -3,6 +3,12 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
+## Unreleased
+
+### Fixed
+
+- Findings: a page with a harmless delay setting (`?delay=3`) is no longer a proven `timing` finding. After the delays held, the engine sends the same request with only the number in place of the payload, twice at most, and that must not wait. Where the delay is a bare number, alone or behind a name (`slow(delay: 3)`), the proof needs `control_flow_id`: the double-delay request with another value changed, not the session or a token. Older findings of this kind without a control can still be retested as "fixed"; while the page waits, the retest is "inconclusive"; verifying one again leaves it as it is.
+
 ## v1.5.0 — 2027-01-02
 
 ### Added

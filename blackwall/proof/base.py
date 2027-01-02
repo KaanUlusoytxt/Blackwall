@@ -12,6 +12,7 @@ MIN_MARKER = 6
 MAX_MARKER = 300
 MIN_DELAY_S = 1.0
 MAX_DELAY_S = 8.0
+CONTROL_TRIES = 2           # the control of a timing proof: sent once more when it waits, one slow answer may be chance
 MAX_BODY = 2_000_000        # response bytes looked at for a marker
 MAX_FINDINGS_PER_TOKEN = 100
 MAX_VERIFICATIONS = 3       # replaying verifications per finding (the record counts as the first), agents only
@@ -23,6 +24,10 @@ REFLECTION_CHARS = "<>\"'"
 
 class ProofError(ValueError):
     """The proof (or the finding) is malformed: HTTP 400 with this reason."""
+
+
+class NoControl(ProofError):
+    """A timing proof whose delay is a bare number and that has no control of its own (all recorded before one was asked for)."""
 
 
 class Stop(Exception):

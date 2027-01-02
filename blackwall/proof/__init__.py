@@ -15,7 +15,11 @@ re-send path (``POST /api/repeater/send``: the replays land in History with sour
 ``timing``         flow_id, double_flow_id, baseline_flow_id,       the same request, ONE parameter value changed:
                    min_delay_s (1..8)                               d / 2d / none (values contain d, 2d); payload
                                                                     >= 0.8 d and double >= 1.6 d slower than the
-                                                                    slowest baseline; a timeout is never a delay
+                                                                    slowest baseline; a timeout is never a delay. Then
+                   control_flow_id?                                 2d without the payload must NOT wait (delay.py): the
+                                                                    engine sends the number alone in its place, or,
+                                                                    when the delay is a bare number, control_flow_id
+                                                                    (d kept, ONE OTHER value changed)
 ``differential``   original_flow_id, true_flow_ids[2],              the same request, ONE parameter value changed to
                    false_flow_ids[2]                                four different values; same status everywhere;
                                                                     trues ~ original, falses alike and different
@@ -54,7 +58,7 @@ from __future__ import annotations
 from blackwall.proof.base import (
     KINDS, TOTAL_CAP_S, REQUEST_TIMEOUT_S, OAST_WAIT_S, MIN_MARKER, MAX_MARKER, MIN_DELAY_S, MAX_DELAY_S, MAX_BODY,
     SMUGGLING_CAP_S, SMUGGLING_RETEST_CAP_S, MAX_FINDINGS_PER_TOKEN, MAX_VERIFICATIONS, MAX_PARALLEL_ENGINE, MAX_RETESTS, MAX_RETEST_HISTORY,
-    REFLECTION_CHARS, ProofError, Stop, Busy,
+    REFLECTION_CHARS, ProofError, NoControl, Stop, Busy,
 )
 from blackwall.proof.store import (
     SCHEMA, _schema_ready, _connect, init, _row, insert, get, count_for, list_findings, update_result,
@@ -80,7 +84,7 @@ from blackwall.proof.boolean import (
     _b_shape, _span, SSTI_EXAMPLE, TRUE_ADDS_NOTHING, BOOLEAN_HOWTO, _CONST_NO_PROBE, PROBE_ROUNDS, _PROBE_LABELS, _check_boolean, _probe_pieces,
     _with_value, _in_cookie, _order_pieces, _OP_ENCODINGS, _probe_rows, _fit_length, _diff_info,
 )
-from blackwall.proof import smuggling, smuggle_run, fileread, fileread_run, scriptrun, scriptrun_run
+from blackwall.proof import delay, smuggling, smuggle_run, fileread, fileread_run, scriptrun, scriptrun_run
 from blackwall.proof.checks import (
     _PROOF_SOURCES, _num_in, check_proof_flows, _check_one_param, _check_marker, OWNER_HOWTO, OWNER_REQUIRED,
     _TOKEN_PARAM, _check_state,

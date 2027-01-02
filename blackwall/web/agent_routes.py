@@ -327,6 +327,9 @@ def _verify(f: dict, agent: bool, key: str, label: str) -> dict:
         # the caller may not replay these flows (another run's, or the scope changed), or they are gone from History
         # (check_flows gave no rows): nothing is said about the proof
         not_mine = bool(ids) and not rows or owner is not None and any(r["owner"] != owner for r in rows.values())
+        if isinstance(exc, proof.NoControl) and f["status"] == "proven":       # the rule is newer than the finding: that is no failed proof
+            return _candidate(f"this finding was proven before a bare delay needed a control, so it cannot be verified again as it is. Use "
+                              f"retest to see whether the site still waits, or record it anew. {exc}") | NOT_RUN
         return _candidate(str(exc)) | (NOT_RUN if not_mine or not in_scope(f["host"]) else {})
     if agent and (why := agentpolicy.accounts.closed_for(rows.values())):
         return _candidate(f"not replayed: {why}") | NOT_RUN
@@ -680,7 +683,7 @@ def _retest(f: dict, agent: bool, key: str, label: str, sess_id: Optional[int]) 
         ids = proof.proof_flow_ids(p)
         rows = proof.check_flows(ids, f["host"], in_scope)
         _check_replay_host(rows, ids, f["host"])
-        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"], again=not agent)
+        proof.check_proof_flows(p, rows, f["url"], owner, f["vuln_class"], again=not agent, recorded=True)
     except proof.ProofError as exc:
         return base | _inconclusive(f"the proof cannot be replayed now: {exc}") | {"recorded": False}
     names: list[str] = []

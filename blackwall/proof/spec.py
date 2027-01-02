@@ -5,7 +5,7 @@ import re
 from typing import Any, Optional
 
 from blackwall.proof.base import (
-    KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, SCRIPT_CAP_S, SMUGGLING_CAP_S,
+    CONTROL_TRIES, KINDS, MAX_DELAY_S, MAX_MARKER, MIN_DELAY_S, MIN_MARKER, ProofError, REFLECTION_CHARS, SCRIPT_CAP_S, SMUGGLING_CAP_S,
     TOTAL_CAP_S,
 )
 from blackwall.proof import scriptrun
@@ -75,6 +75,10 @@ def normalize(proof: Any) -> dict:
             out[k] = _flow_id(proof, k)
         if len({out["flow_id"], out["double_flow_id"], out["baseline_flow_id"]}) != 3:
             raise ProofError("proof.flow_id, double_flow_id and baseline_flow_id must be three different flows")
+        if (cid := _flow_id(proof, "control_flow_id", required=False)) is not None:        # needed or not: see delay.check
+            if cid in out.values():
+                raise ProofError("proof.flow_id, double_flow_id, baseline_flow_id and control_flow_id must be four different flows")
+            out["control_flow_id"] = cid
         d = proof.get("min_delay_s")
         if isinstance(d, bool) or not isinstance(d, (int, float)) or not MIN_DELAY_S <= d <= MAX_DELAY_S:
             raise ProofError(f"proof.min_delay_s must be a number from {MIN_DELAY_S:g} to {MAX_DELAY_S:g}")
@@ -182,15 +186,17 @@ def schedule(proof: dict) -> list[int]:
         return [rid, chk, proof["control_action_flow_id"], chk, act, chk, chk,
                 rid, chk, act, chk]
     if k == "timing":
-        return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3
+        # then the control: the agent's own flow, or the one the engine builds (``plan`` adds that one)
+        return [proof["baseline_flow_id"], proof["flow_id"], proof["double_flow_id"]] * 3 + [
+            x for x in (proof.get("control_flow_id"),) if x] * CONTROL_TRIES
     return [proof["original_flow_id"], *proof["true_flow_ids"], *proof["false_flow_ids"]] * 2
 
 
 def cap_for(proof: dict) -> float:
-    """Wall-clock cap of one verification. Timing replays are legitimately slow (3 x (d + 2 d + base)), so the cap
-    follows the claimed delay; the per-request timeout (2 d + 5) always fits inside it."""
+    """Wall-clock cap of one verification. Timing replays are legitimately slow (3 x (d + 2 d + base), then the
+    control, twice at most and as slow as 2 d), so the cap follows the claimed delay; the per-request timeout (2 d + 5) always fits inside it."""
     if proof["kind"] == "timing":
-        return 12 * proof["min_delay_s"] + 21        # 3 x (base < d + payload + double) with room; d = 8: 117 s
+        return 16 * proof["min_delay_s"] + 17        # with room; d = 8: 145 s (the MCP client waits 150 s)
     if proof["kind"] == "smuggling":
         return SMUGGLING_CAP_S
     if proof["kind"] == "script_run":

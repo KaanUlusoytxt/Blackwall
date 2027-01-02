@@ -4,6 +4,7 @@ flow owner and the budget key. Without it the engine replayed, for the agent, re
 send (security review before v1.0.0, finding A)."""
 from __future__ import annotations
 
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,7 +29,8 @@ class _H(BaseHTTPRequestHandler):
     def do_GET(self):
         q = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
         type(self).hits.append(self.path)
-        time.sleep(float(q.get("sleep", 0)))
+        m = re.search(r"sleep\((\d)\)", q.get("sleep", ""))
+        time.sleep(int(m[1]) if m else 0)
         d = b"hello"
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
@@ -112,7 +114,7 @@ def test_background_timing_proof_keeps_the_agent_guard_and_sends_nothing_out_of_
     """Scope lists only the NAME; the loopback IP it resolves to is no longer listed. The agent's own request is
     refused by netguard, so the timing proof's replays (background thread) must be refused too: 0 target hits."""
     monkeypatch.setattr(agent_routes, "VERIFY_WAIT_S", 0.1)         # force the detached path as well
-    a, b, z = _flow(agent_api, target.port, "/t?sleep=1"), _flow(agent_api, target.port, "/t?sleep=2"), \
+    a, b, z = _flow(agent_api, target.port, "/t?sleep=sleep(1)"), _flow(agent_api, target.port, "/t?sleep=sleep(2)"), \
         _flow(agent_api, target.port, "/t?sleep=0")
     config.save(dict(config.load(), allowed_hosts=["localhost"]))
     n0, m0 = len(_H.hits), _max_id()
@@ -129,7 +131,7 @@ def test_background_timing_proof_keeps_the_agent_guard_and_sends_nothing_out_of_
 
 
 def test_background_timing_proof_writes_its_flows_as_the_agent_and_charges_its_budget(agent_api, target, spy):
-    a, b, z = _flow(agent_api, target.port, "/t?sleep=1"), _flow(agent_api, target.port, "/t?sleep=2"), \
+    a, b, z = _flow(agent_api, target.port, "/t?sleep=sleep(1)"), _flow(agent_api, target.port, "/t?sleep=sleep(2)"), \
         _flow(agent_api, target.port, "/t?sleep=0")
     used0, m0 = agent_api.get("/api/agent/status").json()["requests"]["used"], _max_id()
     r = agent_api.post("/api/agent/findings", json=_timing_finding(target.port, a, b, z))

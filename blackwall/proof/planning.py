@@ -9,7 +9,8 @@ from typing import Optional
 
 from blackwall import agentpolicy
 from blackwall.proof import fileread, scriptrun, smuggling
-from blackwall.proof.base import ProofError, REQUEST_TIMEOUT_S
+from blackwall.proof.base import CONTROL_TRIES, ProofError, REQUEST_TIMEOUT_S
+from blackwall.proof.delay import control_param, engine_control
 from blackwall.proof.spec import schedule
 from blackwall.proof.flows import (
     IDENTITY_HEADERS, _headers_of, _plain_value, _scrub, _session_identity, _shown, browser_of, describe_state_diff, own_browsers,
@@ -94,6 +95,15 @@ _ELSEWHERE = ", with the User-Agent of another identity"
 _WITNESS_AS_GUEST = "the session flow sent without any session (built by the engine)"
 
 
+def _own_control(proof: dict, rows: dict) -> Optional[dict]:
+    """The control the engine builds for a timing proof. None: the proof has its own, or (recorded before one was asked for) none,
+    and then its run ends before it."""
+    try:
+        return engine_control(proof, rows)
+    except ProofError:
+        return None
+
+
 def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
     """``{cost, facts, unsafe_ids, costs}`` of one verification, from ``agentpolicy._plan_send_request`` (the function
     the send_request gate uses): TE / verbatim / method-override flows are unsafe and cost what the gate says. The
@@ -155,6 +165,8 @@ def plan(proof: dict, rows: dict[int, sqlite3.Row]) -> dict:
             probe.append(derived(r, r["_label"] + what + " (shown as NNNNNN / MMMMMM, nnnnnn / mmmmmm in quotes: "
                                  "picked at random when sent)", t))
         out += probe * PROBE_ROUNDS
+    if proof["kind"] == "timing" and (r := _own_control(proof, rows)):
+        out += [derived(r, r["_label"] + " (built by the engine)", proof["double_flow_id"])] * CONTROL_TRIES
     if proof["kind"] == "file_read":
         fid = proof["flow_id"]
         built = [derived(r, r["_label"], fid) for r in fileread.planned(rows[fid])]
@@ -193,6 +205,11 @@ def approval_notes(proof: dict, rows: dict) -> list[str]:
                 f"with the flipping comparison's literals replaced by fresh random ones it picks when it sends them "
                 f"(true: N=N, false: N=M; for two single numbers also N<M and M<N), {PROBE_ROUNDS} rounds, each with "
                 f"literals of its own; the page must follow the truth of the condition every time"]
+    if proof["kind"] == "timing":
+        did, cid = proof["double_flow_id"], proof.get("control_flow_id")
+        what = (f"the control flow {cid}, which has the delay of flow {did} and another {control_param(proof, rows)}" if cid else
+                r["_label"].partition(": ")[2] if (r := _own_control(proof, rows)) else "")
+        return [f"timing: after the three flows (three times each) the engine sends {what}, at most twice; it must not wait"] if what else []
     if proof["kind"] != "state_change":
         return []
     a, c = rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]]

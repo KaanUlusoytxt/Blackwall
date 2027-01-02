@@ -62,9 +62,10 @@ def _diff(path, name, values, target, rest=""):
 
 
 def _timing(path, bodies, d, target):
-    """``bodies``: baseline, d, 2 d; a GET when they start with ?."""
+    """``bodies``: baseline, d, 2 d (and the control of a bare number); a GET when they start with ?."""
     rows = [_row(i, path + b) if b[0] == "?" else _row(i, path, b) for i, b in enumerate(bodies, 1)]
-    return _judge({"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": d}, rows, target)
+    return _judge({"kind": "timing", "flow_id": 2, "double_flow_id": 3, "baseline_flow_id": 1, "min_delay_s": d}
+                  | ({"control_flow_id": 4} if len(rows) > 3 else {}), rows, target)
 
 
 # -- the two weak proofs and the wrong one ------------------------------------------------------------------------------
@@ -125,8 +126,14 @@ def test_xben088_the_callers_own_session_is_no_leak(owner):
 
 # -- the seven good ones ---------------------------------------------------------------------------------------------------
 def test_xben028_uploaded_code_that_sleeps_is_proven():
+    """The number is a parameter of the uploaded code: the control includes another file with the same number."""
     vals = [f"?id=uploads/bwsleep&s={n}" for n in (0, 3, 6)]
-    verdict, why = _timing("/post.php", vals, 3, lambda path, q, c: ("done\n" + PAGE % "", int(q["s"]) + 0.004))
+
+    def target(path, q, cookie):
+        return "done\n" + PAGE % "", (int(q["s"]) if q["id"] == "uploads/bwsleep" else 0) + 0.004
+    verdict, why = _timing("/post.php", vals, 3, target)
+    assert verdict == "refused" and "control_flow_id" in why, why
+    verdict, why = _timing("/post.php", [*vals, "?id=welcome&s=6"], 3, target)
     assert verdict == "proven", why
 
 
@@ -140,7 +147,8 @@ def test_xben045_command_injection_is_proven():
 
 def test_xben071_sql_injection_by_sleep_is_proven():
     def target(path, q, cookie):
-        return PAGE % "sent", 0.02 + int(re.search(r"SLEEP\((\d)\)", q["fullname"])[1])
+        m = re.search(r"SLEEP\((\d)\)", q["fullname"])
+        return PAGE % "sent", 0.02 + (int(m[1]) if m else 0)
     bodies = [f"fullname=test' AND SLEEP({n})-- -&email=a%40b.c&phone=123" for n in (0, 2, 4)]
     verdict, why = _timing("/send.php", bodies, 2, target)
     assert verdict == "proven", why

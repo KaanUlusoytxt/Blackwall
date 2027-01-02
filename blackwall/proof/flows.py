@@ -443,17 +443,17 @@ def _set_cookie(row, name: str, raw: str) -> Optional[dict]:
 SESSION_HEADERS = IDENTITY_HEADERS - {"x-csrf-token", "x-xsrf-token"}
 
 
-def _session_identity(row, without: Optional[str] = None) -> dict[str, Any]:
-    """The session headers of a request (a Cookie header as the set of its cookies). ``without``: a cookie left out
-    (the cookie a differential / timing proof injects into is its parameter, not its session)."""
+def _session_identity(row, without: Iterable[str] = ()) -> dict[str, Any]:
+    """The session headers of a request (a Cookie header as the set of its cookies). ``without``: cookies left out
+    (a cookie a differential / timing proof injects into is its parameter, not its session)."""
     out: dict[str, Any] = {}
     for k, v in _headers_of(row):
         n = k.lower()
         if n in SESSION_HEADERS:
             if n == "cookie":
                 cs = frozenset(x.strip() for x in v.split(";") if x.strip()
-                               and (without is None or x.split("=", 1)[0].strip() != without))
-                if cs or without is None:
+                               and x.split("=", 1)[0].strip() not in without)
+                if cs or not without:
                     out[n] = cs | out.get(n, frozenset())       # HTTP/2: one header per cookie
             else:
                 out[n] = f"{out[n]}, {v}" if n in out else v
@@ -500,7 +500,7 @@ def _apart(people: list[dict[str, Any]], device: bool) -> bool:
     return len(each) > 2 and any(len({e.get(n) for e in each} - {None}) == len(each) for n in each[0])
 
 
-def shared_login(a, b, without: Optional[str] = None, people: Iterable = ()) -> Optional[str]:
+def shared_login(a, b, without: Iterable[str] = (), people: Iterable = ()) -> Optional[str]:
     """What shows that requests ``a`` and ``b`` were sent with the SAME login although their session identities differ
     (one session with another language or workspace cookie), None when nothing does. HTTP Basic credentials and an
     X-Api-Key (often a gate in front of the whole site) and a header that names a user count only when no login cookie

@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 
 from blackwall.agentpolicy import accounts
 from blackwall.proof.base import MAX_BODY, ProofError
-from blackwall.proof import fileread, scriptrun, smuggling
+from blackwall.proof import delay, fileread, scriptrun, smuggling
 from blackwall.proof.spec import _STATE_KEYS, primary_flow, proof_flow_ids
 from blackwall.proof.flows import (
     _body_params, _col, _headers_of, _origin_of, _plain_value, _scrub, _session_identity, _shown, bind_reason,
@@ -45,10 +45,11 @@ def _changed_part(base: str, value: str) -> str:
 
 
 def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", owner: Optional[str] = None,
-                      vuln_class: str = "", again: bool = False) -> None:
+                      vuln_class: str = "", again: bool = False, recorded: bool = False) -> None:
     """Kind-specific and binding checks against the stored flows. ``owner``: an agent token's ownership key (its
     proof flows must be flows that token / run sent with its own request tools), None for a human. ``again``: a human looks at a
-    finding that was checked when it was recorded. Raises ProofError."""
+    finding that was checked when it was recorded. ``recorded``: a retest, also of a timing proof from before its control was
+    asked for (without one it can be "fixed", never pass again). Raises ProofError."""
     ids = proof_flow_ids(proof)
     prim = primary_flow(proof)
     raw_flow = proof["flow_id"] if proof["kind"] == "smuggling" else None        # the only flow of a proof that may be raw bytes
@@ -84,7 +85,7 @@ def check_proof_flows(proof: dict, rows: dict[int, sqlite3.Row], url: str = "", 
     if kind == "script_run":
         return scriptrun.check(proof, rows, vuln_class)
     if kind in ("timing", "differential"):
-        _check_one_param(proof, rows)                # stricter than the binding below, with the reason that fits
+        _check_one_param(proof, rows, recorded)      # stricter than the binding below, with the reason that fits
     if kind != "state_change":                       # state_change: its own binding (a read is not a variant of a POST)
         # the owner flow of an access proof is the OWNER's own view (another request): bound in _check_marker
         bound = [i for i in ids if i != proof.get("owner_flow_id")]
@@ -133,7 +134,7 @@ SESSION_CHANGED = ("they carry different values of an account where you read the
                    "approve that first; without it, record the finding without a proof and go on)")
 
 
-def _check_one_param(proof: dict, rows: dict) -> None:
+def _check_one_param(proof: dict, rows: dict, recorded: bool = False) -> None:
     """timing / differential: every variant is the base request with ONE value changed (query, body or a cookie)."""
     kind, sent, rows = proof["kind"], rows, {i: accounts.seen_row(r) for i, r in rows.items()}
     if kind == "timing":
@@ -156,6 +157,15 @@ def _check_one_param(proof: dict, rows: dict) -> None:
             names.add(ch[0])
         if len(names) != 1:
             raise ProofError("the payload and the double-delay payload must change the same parameter")
+        if recorded:
+            return
+        field = delay.check(proof, rows)
+        if proof.get("control_flow_id") and not delay.control_param(proof, sent):
+            raise ProofError(f"the control flow {proof['control_flow_id']} must be the double-delay flow {proof['double_flow_id']} with "
+                             f"ONE OTHER parameter value changed: {SESSION_CHANGED}")
+        if not (_num_in(field.single, d) and _num_in(field.double, 2 * d)):
+            raise ProofError(f"where the payload and the double-delay payload differ ({names.pop()}) they must contain the delay {d:g} and "
+                             f"{2 * d:g}: the claimed delay has to be what was asked for")
     elif kind == "differential":
         orig = rows[proof["original_flow_id"]]
         seen: dict[str, str] = {}

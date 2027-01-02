@@ -125,7 +125,7 @@ HUNT_OWN_TOOLS = ("finish",)
 MAX_DOWN_ANSWERS = 4
 MAX_DOWN_CLAIMS = 2                 # a goal claim refused while the target is silent may be corrected so often (History is still there)
 TARGET_DOWN = "the target stopped answering, and stayed silent while the tools waited for it"
-PROOF_WAIT_S, PROOF_POLL_S = 250.0, 2.0       # after ``finish``: a timing proof takes two minutes at most, a smuggling proof four
+PROOF_WAIT_S, PROOF_POLL_S = 250.0, 2.0       # after ``finish``: a timing proof takes two and a half minutes at most, a smuggling proof four
 ALLOWED_TOOLS = (tuple(f"mcp__blackwall__{t}" for t in HUNT_BLACKWALL_TOOLS)
                  + tuple(f"mcp__hunt__{t}" for t in HUNT_OWN_TOOLS))
 DISALLOWED_BUILTINS = [
@@ -193,9 +193,14 @@ flow_ids, evidence, confidence, proof). `proof` is {"kind": ...} with one of:
   same request with that one parameter value changed. The marker must leave the place it lands in; in page text it needs an
   event handler or a script (<img src=x onerror=alert(1)>; a plain <b> proves nothing).
 - oast: {flow_id, oast_id}. oast_id is the first DNS label of a payload URL from check_oast.
-- timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s}. The same request three times, ONE
+- timing: {flow_id, double_flow_id, baseline_flow_id, min_delay_s, control_flow_id?}. The same request three times, ONE
   parameter value changed: delay d (1-8 s), twice d, none. The double must be slower than the single by
-  0.5 d (a fixed delay for any odd value is no proof); same status on all.
+  0.5 d (a fixed delay for any odd value is no proof); same status on all. Write the number into the payload
+  (sleep(3), ;sleep 3): the engine then sends the bare number in its place, and a page that waits for that only has
+  a delay setting. Where an endpoint deletes or changes a record, that number may be the id of another one: use another
+  endpoint or other delays. When the delay must be a bare value (?d=3, slow(delay: 3), the payload in another parameter or
+  cookie), give control_flow_id: the double request, the same delay, with that OTHER value (no session, no token) changed to a harmless one;
+  it must not wait.
 - differential: {original_flow_id, true_flow_ids: [2], false_flow_ids: [2]}. Boolean-based injection only:
   the original, two true and two false variants, one parameter value changed, same status throughout.
   The values are one payload that differs only in ONE literal comparison the engine evaluates: true in

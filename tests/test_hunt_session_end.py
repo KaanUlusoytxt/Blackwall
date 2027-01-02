@@ -225,7 +225,7 @@ def test_a_proof_with_a_closed_account_is_not_tried(lab):
     a = lab.user(sid=ALICE)
     h = lab.start(a)
     lab.site.pages["/open2"] = lambda req: Srv.reply(f"<p>{TEXT}</p>".encode())
-    x, y = _send(lab, "/open2?q=1", a)["flow_id"], _send(lab, "/open2?q=2", a)["flow_id"]
+    x, y = _send(lab, "/open2?q=sleep(1)", a)["flow_id"], _send(lab, "/open2?q=sleep(2)", a)["flow_id"]
     plan = {"kind": "timing", "flow_id": x, "double_flow_id": y, "baseline_flow_id": _send(lab, "/open2?q=0", a)["flow_id"], "min_delay_s": 1.0}
     _gone(lab)
     assert _send(lab, "/account", a)["account_state"]

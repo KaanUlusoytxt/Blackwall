@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 from urllib.parse import quote, quote_plus, unquote_plus
 
 from blackwall import active
-from blackwall.proof.base import MAX_BODY, OAST_WAIT_S, ProofError, Stop
+from blackwall.proof.base import CONTROL_TRIES, MAX_BODY, OAST_WAIT_S, ProofError, Stop
 from blackwall.proof.spec import _STATE_KEYS, STATE_READS, cap_for
 from blackwall.proof.flows import (
     _body_params, _headers_of, _inserted, _params_of, _plain_value, _scrub, _session_identity, _shown, describe_diff,
@@ -20,6 +20,7 @@ from blackwall.proof.flows import (
 from blackwall.agentpolicy import accounts
 from blackwall.proof.boolean import PROBE_ROUNDS, TRUE_ADDS_NOTHING, _diff_info, _probe_rows
 from blackwall.proof.checks import OWNER_HOWTO, OWNER_REQUIRED
+from blackwall.proof.delay import control_param, engine_control
 from blackwall.proof.markers import other_charset
 from blackwall.proof.planning import _browser_rows, _owner_rows
 from blackwall.proof.replay import (
@@ -372,9 +373,38 @@ def _timing(p: dict, rp: Replayer) -> dict:
                      f"slowest payload {max(pay):.2f} s = {step:.2f} s, needs >= {0.5 * delay:.2f} s (0.5 x {delay:g} "
                      f"s): it looks like a fixed penalty / delay for any unusual value, not the delay that was asked "
                      f"for", rp)
+    held, quick = _timing_control(p, rp, slow, next(iter(codes[bid])))
+    if not held:
+        return _fail(quick, rp)
     return _ok(f"payload +{gap1:.2f} s and double-delay payload +{gap2:.2f} s over the slowest baseline "
                f"({slow:.2f} s), double-delay +{step:.2f} s over the slowest payload; needed >= {0.8 * delay:.2f} s, "
-               f">= {1.6 * delay:.2f} s and >= {0.5 * delay:.2f} s", rp)
+               f">= {1.6 * delay:.2f} s and >= {0.5 * delay:.2f} s. {quick}", rp)
+
+
+def _timing_control(p: dict, rp: Replayer, slow: float, code: Any) -> tuple[bool, str]:
+    """(passed, why): the double-delay request without what runs the payload must not wait. Never GONE: the payload IS slow.
+    ``slow``: the slowest baseline; ``code``: the status of all replays before."""
+    did, cid, asked = p["double_flow_id"], p.get("control_flow_id"), 2 * p["min_delay_s"]
+    try:
+        row = engine_control(p, rp.rows)
+    except ProofError as exc:            # only a proof recorded before the control was asked for gets here
+        return False, f"the payload waits, but the proof has no control that shows why: {exc}"
+    what = f"the control flow {cid} ({control_param(p, rp.rows)} changed)" if cid else f"the {row['_label']}"
+    for _ in range(CONTROL_TRIES):
+        d = rp.replay(cid or did, asked + 5, row=row)
+        if (err := _failed(d)):
+            return False, f"{what} got no complete response ({err}): without it nothing shows that the payload makes the target wait"
+        took, now = (d.get("duration_ms") or 0.0) / 1000.0 - slow, d.get("status_code")
+        if cid and now != code:
+            return False, (f"{what} answered {now} and the other replays {code}: a control must be the same kind of answer (a refusal or "
+                           f"a missing page is quick for reasons of its own)")
+        if took < 0.5 * asked:
+            return True, (f"{what[0].upper()}{what[1:]} did not wait ({took:+.2f} s)" + (f" and answered {now}" if now != code else "")
+                          + (". Whether that value is what runs the payload is for a human to judge" if cid else ""))
+    return False, (f"{what} waits as well (+{took:.2f} s, sent {CONTROL_TRIES} times): the page waits for the number itself (a delay "
+                   f"setting), " + ("whatever that other value is" if cid else "not because it runs the payload")
+                   + ". If the payload does run, " + ("change the value it is in to one without effect" if cid else
+                                                      "write the number into the command itself (sleep 3)"))
 
 
 def _echo_forms(value: str) -> list[str]:

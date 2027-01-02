@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from blackwall import active, db
 from blackwall.agentpolicy import accounts
 from blackwall.proof.base import MAX_BODY, REQUEST_TIMEOUT_S, Stop, TOTAL_CAP_S
+from blackwall.proof.delay import control_param
 from blackwall.proof.flows import (
     _params_of, _plain_values, _scrub, _session_identity, one_param_variant, state_param_diff, wire_path,
 )
@@ -58,8 +59,8 @@ def _other_target(row, sent) -> Optional[str]:
 def _guard(proof: Optional[dict], rows: dict) -> Callable:
     """(replayed row, request really sent) -> what a session rule or a global header changed in it that the proof stands
     on, else None: the parameter with the payload; in access mode who asks and for what; in a state_change what is
-    changed and what is read. A refreshed session next to a payload, a new CSRF token or an extra header is no such
-    change. (The other kinds replay an original or a control with the same other parameters: a page that a rule changed
+    changed and what is read; next to a bare delay the value its control changes. A refreshed session next to a
+    payload, a new CSRF token or an extra header is no such change. (The other kinds replay an original or a control with the same other parameters: a page that a rule changed
     shows there.)"""
     kind = (proof or {}).get("kind")
     if kind == "replay_marker" and not proof.get("reflection"):
@@ -84,7 +85,7 @@ def _guard(proof: Optional[dict], rows: dict) -> Callable:
             sent_text = f"{sent['url']} {sent['req_headers']} " + bytes(sent["req_body"] or b"").decode("latin-1")
             return "the payload" if text not in sent_text else _other_target(row, sent)
         return number
-    param, read = None, _plain_values
+    param, other, read = None, None, _plain_values
     if kind == "state_change":
         ch, _ = state_param_diff(rows[proof["action_flow_id"]], rows[proof["control_action_flow_id"]])
         param, read = ch, lambda row, name: _params_of(row).get(name)
@@ -94,11 +95,14 @@ def _guard(proof: Optional[dict], rows: dict) -> Callable:
                 "timing": lambda: (proof["baseline_flow_id"], proof["flow_id"]),
                 "replay_marker": lambda: (proof["flow_id"], proof["control_flow_id"])}[kind]()
         param, _ = one_param_variant(rows[a], rows[b], cookies=kind != "replay_marker") if b else (None, "")
+        other = control_param(proof, rows)
 
     def payload(row, sent) -> Optional[str]:
         if param and (kind != "state_change" or abs(int(row["id"])) in ids) \
                 and read(row, param[0]) != read(sent, param[0]):
             return f"the value of {_scrub(param[0])}"
+        if other and read(row, other) != read(sent, other):
+            return f"the value of {_scrub(other)}"
         return _other_target(row, sent) if kind == "state_change" else None
     return payload
 

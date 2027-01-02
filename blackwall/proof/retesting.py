@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 from blackwall.agentpolicy import accounts
 from blackwall.proof.base import OAST_WAIT_S, ProofError, REQUEST_TIMEOUT_S, SMUGGLING_RETEST_CAP_S, Stop
 from blackwall.proof.spec import cap_for, primary_flow, schedule
+from blackwall.proof.delay import control_param, session_control
 from blackwall.proof.flows import (
     _body_params, _col, _cookies_of, _headers_of, _params_of, _scrub, _session_identity, _set_cookie,
     one_param_variant, plain_read, shared_login,
@@ -133,6 +134,10 @@ def _still_one_param(proof: dict, rows: dict) -> Optional[str]:
         if not ch:
             return f"flow {i} is no longer flow {base} with one value changed ({why})"
         names.add(ch[0])
+    if proof.get("control_flow_id") and control_param(proof, rows) in (None, *names):
+        return f"flow {proof['control_flow_id']} is no longer the double-delay flow with one other value changed"
+    if (why := session_control(proof, rows)):
+        return why
     return None if len(names) == 1 else "the variants no longer change the same parameter"
 
 
@@ -156,21 +161,22 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
     # a differential / timing proof whose value is a COOKIE: that cookie is the parameter under test, not part of
     # the session. Every flow keeps its own value of it (else the payload is gone, all variants are the same request
     # and the evidence looks gone: a false "fixed"); only the other session headers / cookies are refreshed
-    pc = _changed_param(proof, rows)
-    inj = pc.split(":", 1)[1] if pc and pc.startswith("cookie:") else None
+    # (and the one the control of a bare delay changes: the payload is there)
+    inj = [x.split(":", 1)[1] for x in (_changed_param(proof, rows), control_param(proof, rows)) if x and x.startswith("cookie:")]
+    shown = ", ".join(inj)
     ident = _session_identity(rows[primary_flow(proof)], inj)
     if not ident:
         raise ProofError("the finding's own request carries no session (no Cookie / Authorization / identity header"
-                         + (f" besides the cookie {inj} the payload is in" if inj else "") +
+                         + (f" besides the cookie {shown} the payload is in" if inj else "") +
                          "): there is no session to refresh, retest without session_from_flow_id")
     mine = _session_identity(sess_row, inj)
     if inj and _cookies_of(sess_row) is None:
         raise ProofError(f"session_from_flow_id={sid}: its Cookie header cannot be split into plain name=value pairs "
                          f"(several Cookie headers, a cookie named twice, a piece without a name or a quoted value): "
-                         f"the engine would have to rewrite it to keep the injected cookie {inj} in it. Give a flow "
+                         f"the engine would have to rewrite it to keep the injected cookie {shown} in it. Give a flow "
                          f"with a plain Cookie header")
     if inj and not mine:
-        raise ProofError(f"session_from_flow_id={sid} carries no session besides the cookie {inj}, which is the "
+        raise ProofError(f"session_from_flow_id={sid} carries no session besides the cookie {shown}, which is the "
                          f"parameter this proof injects into (each flow keeps its own value of it): there is nothing "
                          f"to refresh, retest without session_from_flow_id")
     people = [sess_row, *(r for r in rows.values() if _session_identity(r, inj) not in (ident, {}))]
@@ -193,15 +199,15 @@ def with_session(proof: dict, rows: dict, sess_row) -> tuple[dict, list[str]]:
             drop = {k.lower() for k, _ in own}
             hs = [[k, v] for k, v in _headers_of(r) if k.lower() not in drop and k.lower() not in names]
             new = [[k, v] for k, v in got]
-            if inj:
-                mine_val = next((v for k, v in (_cookies_of(r) or []) if k == inj), None)
+            for name in inj:
+                mine_val = next((v for k, v in (_cookies_of(r) or []) if k == name), None)
                 ck = [n for n, (k, _v) in enumerate(new) if k.lower() == "cookie"]
                 if mine_val is None or len(ck) != 1:
                     raise ProofError(f"flow {i} or session_from_flow_id={sid} has no single Cookie header to keep "
-                                     f"the injected cookie {inj} in")
-                fresh = _set_cookie({"req_headers": json.dumps(new)}, inj, mine_val)
+                                     f"the injected cookie {name} in")
+                fresh = _set_cookie({"req_headers": json.dumps(new)}, name, mine_val)
                 new = json.loads(fresh["req_headers"]) if fresh else \
-                    [[k, (v + "; " if v.strip() else "") + f"{inj}={mine_val}" if n == ck[0] else v]
+                    [[k, (v + "; " if v.strip() else "") + f"{name}={mine_val}" if n == ck[0] else v]
                      for n, (k, v) in enumerate(new)]
             d["req_headers"] = json.dumps(hs + new)
             fresh_vals = {k.lower(): v for k, v in _headers_of(sess_row)}
@@ -250,11 +256,11 @@ def _answer_problem(seen: list[tuple[int, dict]], rows: dict, fresh_session: boo
     for fid, d in seen:
         code = d.get("status_code")
         if code is None:
-            return (f"the replay of flow {fid} got no response ({_scrub(str(d.get('error') or 'no response'))}): the "
+            return (f"the replay of flow {abs(fid)} got no response ({_scrub(str(d.get('error') or 'no response'))}): the "
                     f"target was not reached, so nothing can be said about a fix")
         notes = [n for n in (d.get("session_notes") or []) if isinstance(n, str)]
         if any("truncated" in n or "still open" in n for n in notes):
-            return f"the answer to the replay of flow {fid} was cut short (truncated): a partial body says nothing about a fix"
+            return f"the answer to the replay of flow {abs(fid)} was cut short (truncated): a partial body says nothing about a fix"
         if fid < 0:
             continue        # a request the proof builds itself (the owner's view as the exploit identity): no stored
                             # answer; the proof judges it (no response or another kind of answer is a failure there)

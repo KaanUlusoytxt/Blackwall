@@ -227,6 +227,21 @@ def test_two_values_of_one_account_are_no_difference_of_one_parameter(lab, kind)
     assert "different values of an account" not in claim(steps, [])
 
 
+def test_the_control_of_a_bare_delay_has_the_same_session_and_is_a_flow_of_the_run(lab):
+    a = lab.user(sid=ALICE)
+    h = lab.start(a)
+    send = lambda x, d: _send(lab, f"/p?x={x}&d={d}", a)["id"]          # noqa: E731
+    base, one, two, good = send("evil", 0), send("evil", 1), send("evil", 2), send("good", 2)
+    claim = lambda **more: json.dumps(_claim(h, lab.site.origin + "/p", kind="timing", baseline_flow_id=base, flow_id=one,      # noqa: E731
+                                             double_flow_id=two, min_delay_s=1, **more), ensure_ascii=False)
+    assert "d: the delay is a bare number there" in claim()
+    assert "payload not slow enough" in claim(control_flow_id=good)
+    _send(lab, "/renew", a)
+    said = claim(control_flow_id=send("good", 2))
+    assert "the control flow" in said and "different values of an account" in said and ALICE[:6] not in said and "new." not in said
+    assert "a proof may only use flows you sent yourself" in claim(control_flow_id=lab.user("/p?x=good&d=2", sid=ALICE))
+
+
 def test_where_every_answer_renews_the_login_a_race_sends_two_requests_with_one(lab):
     """What the reason above tells the agent to do there."""
     renews = lambda req: Srv.reply(f"<p>orders of {lab.site.who.get(lab.site.sid(req))}</p>".encode(), extra=f"Set-Cookie: sid={lab.site.renewed(req)}; Path=/\r\n")  # noqa: E731

@@ -475,6 +475,26 @@ def test_timing_fixed_needs_every_payload_replay_undelayed(agent_api, tgt):
     assert res["verdict"] == "fixed" and "none of the 6" in res["reason"] and len(res["replay_flow_ids"]) == 9
 
 
+def test_a_bare_delay_recorded_before_its_control_was_asked_for_can_be_fixed(agent_api, tgt):
+    """... and a second look at it takes nothing away: it cannot pass any more, but nothing was sent either."""
+    ids = [_flow(agent_api, tgt, f"/t?q={n}") for n in (0, 1, 2)]                # (the repaired page: nothing waits)
+    p = {"kind": "timing", "baseline_flow_id": ids[0], "flow_id": ids[1], "double_flow_id": ids[2], "min_delay_s": 1}
+    fid = proof.insert("agent-token", "main:test-run", {
+        "title": "t", "vuln_class": "rce", "host": "127.0.0.1", "url": tgt.origin + "/t", "flow_ids": ids, "evidence": "", "confidence": "high",
+        "proof": p}, "proven", {"passed": True, "reason": "ok", "replay_flow_ids": [1], "attempts": 1})
+    before = proof.get(fid)
+    for c in (agent_api, agent_api.human):
+        r = c.post(f"/api/agent/findings/{fid}/verify").json()
+        assert r["status"] == "proven" and "control_flow_id" in r["proof_result"]["reason"] and "retest" in r["proof_result"]["reason"], r
+        assert proof.get(fid) == before
+    res = _retest(agent_api, fid)
+    assert res["verdict"] == "fixed" and len(res["replay_flow_ids"]) == 9, res
+    proof.update_result(proof.get(fid), "candidate", {"passed": False, "reason": "x", "replay_flow_ids": []})
+    r = agent_api.post(f"/api/agent/findings/{fid}/verify").json()
+    assert r["status"] == "candidate" and proof.get(fid)["status"] == "candidate" and "control_flow_id" in proof.get(fid)["proof_result"]["reason"]
+    assert "proven before" not in r["proof_result"]["reason"]
+
+
 def test_timing_with_one_slow_payload_is_inconclusive():
     """Unit: a fixed-looking run where one payload replay was still slow is neither proven nor gone."""
     rows = {1: _row(1, "a"), 2: _row(2, "SLEEP(2)"), 3: _row(3, "SLEEP(4)")}
