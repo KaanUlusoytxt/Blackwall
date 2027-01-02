@@ -131,6 +131,9 @@ approvals** screen. If the agent has a shell, run it in the [cage](docs/agent-sa
 To let a model test one target unattended, use [`blackwall hunt`](docs/agent-safety.md#hunt). It needs Linux, a running
 Blackwall with the target in scope, an Anthropic API key and the [`hunt` extra](docs/install.md#ways-to-install).
 
+**Behind a login:** log in yourself, then `blackwall hunt URL --session A=1234`, where 1234 is the number of a request in History that
+you made with that account. Use test accounts only.
+
 **Another model than Claude:** `blackwall hunt URL --provider deepseek --model deepseek-flash`, with your key in `DEEPSEEK_API_KEY`.
 What the agent reads from the target then goes to DeepSeek. Not yet tried against the real service:
 [what differs](docs/agent-safety.md#another-model-provider).

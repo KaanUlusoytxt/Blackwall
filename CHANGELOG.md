@@ -3,7 +3,7 @@
 Short notes per release; the full text of each is on the
 [GitHub Releases](https://github.com/KaanUlusoytxt/Blackwall/releases) page.
 
-## Unreleased
+## v1.5.0 — 2027-01-02
 
 ### Added
 
